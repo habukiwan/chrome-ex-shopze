@@ -5,8 +5,14 @@
   "version": "1.0.0",
   "description": "Grab products from Riya (by SKU) and create or update them on your Shopsze store.",
   "default_locale": "en",
-  "permissions": ["storage"],
-  "host_permissions": ["https://app.dev-v2.shopsze.com/*"],
+  "permissions": ["storage", "unlimitedStorage"],
+  "host_permissions": [
+    "https://app.dev-v2.shopsze.com/*",
+    "https://*.oraclecloud.com/*",
+    "https://uat-new.riya.com.sa/*",
+    "https://riya.com.sa/*",
+    "https://www.riya.com.sa/*"
+  ],
   "background": {
     "service_worker": "background.js",
     "type": "module"

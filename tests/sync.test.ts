@@ -5,18 +5,49 @@ import { fakeFetch, ok } from './helpers';
 import { createBackground } from '../src/background/handlers';
 import { Store, memoryKV } from '../src/shared/storage';
 import { scrapeHtml } from '../src/shared/riya/parse';
-import { riyaTexts } from '../src/shared/riya/sync';
+import { riyaTexts, variantRows } from '../src/shared/riya/sync';
+import { forgetHashedIds } from '../src/shared/api/products';
 
 const product = scrapeHtml(readFileSync(resolve(__dirname, 'fixtures/riya-product.html'), 'utf8'), 'https://uat-new.riya.com.sa').product!;
 const SKU = product.sku;
 /** Same product without sizes → simple product flow. */
 const simple = { ...product, sizes: [] };
 
-function setup(opts: { failPriceTimes?: number; existingVariants?: any[] } = {}) {
+function setup(
+  opts: {
+    failPriceTimes?: number;
+    existingVariants?: any[];
+    /** Product search results; an array of arrays = pages. */
+    remote?: any[] | any[][];
+    remoteVariants?: any[];
+    createSkuTaken?: boolean;
+    missing?: number[];
+  } = {},
+) {
+  forgetHashedIds();
   let priceFails = opts.failPriceTimes ?? 0;
   let uploads = 0;
+  /** Variants the fake server has, so a re-send sees what the first send created. */
+  const serverVariants: any[] = [...(opts.existingVariants ?? [])];
   const kv = memoryKV({ session: { token: 'T', user: {}, type: null, storeId: 1, hashedStoreId: null, savedAt: '' } });
   const { fetch, calls } = fakeFetch([
+    // Product list search (SKU lookup before create).
+    {
+      method: 'GET',
+      match: /\/api\/merchant\/products\?/,
+      respond: (c) => {
+        const r = opts.remote ?? [];
+        const pages: any[][] = Array.isArray(r[0]) ? (r as any[][]) : [r as any[]];
+        const page = Number(new URL(c.url).searchParams.get('page') ?? 1);
+        return ok({ items: pages[page - 1] ?? [], meta: { lastPage: pages.length } });
+      },
+    },
+    { method: 'GET', match: /\/api\/merchant\/variants\?/, respond: () => ok({ items: opts.remoteVariants ?? [], meta: { lastPage: 1 } }) },
+    ...(opts.missing ?? []).map((id) => ({
+      method: 'GET',
+      match: `/api/merchant/products/${id}`,
+      respond: () => ({ status: 404, json: { message: 'Not found' } }),
+    })),
     {
       method: 'GET',
       match: '/api/merchant/attributes',
@@ -42,17 +73,33 @@ function setup(opts: { failPriceTimes?: number; existingVariants?: any[] } = {})
     {
       method: 'POST',
       match: '/api/merchant/products/321/variants',
-      respond: (c) => ok((c.body as any[]).map((v, i) => ({ id: 500 + i, sku: v.sku }))),
+      respond: (c) => {
+        const made = (c.body as any[]).map((v, i) => ({ id: 500 + serverVariants.length + i, sku: v.sku }));
+        serverVariants.push(...made.map((m) => ({ ...m, values: [{ id: 1 }] })));
+        return ok(made);
+      },
     },
     { method: 'GET', match: /oraclecloud\.com/, respond: () => ({ body: new Blob(['img'], { type: 'image/webp' }) }) },
     { method: 'POST', match: '/api/files/upload', respond: () => ok({ path: `product/img${++uploads}.webp`, url: `https://cdn/img${uploads}.webp` }) },
-    { method: 'POST', match: '/api/merchant/products/physical', respond: () => ({ status: 201, json: { success: true, payload: { data: { id: 321 } } } }) },
+    {
+      method: 'POST',
+      match: '/api/merchant/products/physical',
+      respond: () => {
+        if (opts.createSkuTaken) {
+          // Another browser created it meanwhile: the next lookup finds it.
+          opts.remote = [{ id: 321, sku: SKU, product_type: 'physical' }];
+          return { status: 422, json: { message: 'api.product.sku_unique', errors: { sku: ['taken'] } } };
+        }
+        return { status: 201, json: { success: true, payload: { data: { id: 321 } } } };
+      },
+    },
     {
       method: 'PUT',
       match: '/api/merchant/products/321/price',
       respond: () => (priceFails-- > 0 ? { status: 422, json: { message: 'Invalid', errors: { compare_at_price: ['must be greater'] } } } : ok({})),
     },
     { method: 'PUT', match: '/api/merchant/products/321/inventory', respond: () => ok({}) },
+    { method: 'PUT', match: /\/api\/merchant\/product-variants\/\d+$/, respond: () => ok({}) },
     {
       method: 'GET',
       match: '/api/merchant/products/321',
@@ -67,7 +114,7 @@ function setup(opts: { failPriceTimes?: number; existingVariants?: any[] } = {})
           categories: [{ id: 77 }],
           collections: [{ id: 5 }],
           media: [{ file_path: 'product/img1.webp', is_default: true, sort_order: 0 }],
-          variants: opts.existingVariants ?? [],
+          variants: serverVariants,
           variant_combinations: [],
           sku: SKU,
           weight: 0.4,
@@ -77,7 +124,7 @@ function setup(opts: { failPriceTimes?: number; existingVariants?: any[] } = {})
   ]);
   const bg = createBackground({ store: new Store(kv), fetch });
   const call = async (type: string, req: unknown = {}) => ((await bg.handle({ type, req })) as any);
-  return { kv, calls, call };
+  return { kv, calls, call, bg };
 }
 
 describe('Riya → Shopsze sync', () => {
@@ -147,8 +194,12 @@ describe('Riya → Shopsze sync', () => {
     await call('imports/sync', { skus: [SKU] });
     const before = calls.length;
     await call('imports/sync', { skus: [SKU] });
-    const body = calls.slice(before).find((c) => c.url.endsWith('/321/variants'))!.body as any[];
-    expect(body.every((v) => typeof v.id === 'number')).toBe(true);
+    const second = calls.slice(before);
+    // Existing variants are updated with PUT /product-variants/{id}; no bulk POST, no ids in a POST body.
+    const puts = second.filter((c) => c.method === 'PUT' && c.url.includes('/api/merchant/product-variants/'));
+    expect(puts.length).toBe(product.sizes!.length);
+    expect(puts.every((c) => c.body.id === undefined)).toBe(true);
+    expect(second.some((c) => c.method === 'POST' && c.url.endsWith('/321/variants'))).toBe(false);
     expect(calls.filter((c) => c.url.endsWith('/physical'))).toHaveLength(1);
   });
 
@@ -158,7 +209,7 @@ describe('Riya → Shopsze sync', () => {
     await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
     await call('imports/sync', { skus: [SKU] });
     expect(calls.find((c) => c.url.endsWith('/physical'))!.body.inner_product_type).toBe('simple');
-    expect(calls.some((c) => c.url.includes('/variants'))).toBe(false);
+    expect(calls.some((c) => c.url.includes('/321/variants') || c.url.includes('/product-variants/'))).toBe(false);
   });
 
   it('requires a category before creating', async () => {
@@ -168,6 +219,20 @@ describe('Riya → Shopsze sync', () => {
     expect(r.data[SKU].sync.status).toBe('error');
     expect(r.data[SKU].sync.failedStep).toBe('details');
     expect(calls.some((c) => c.url.endsWith('/physical'))).toBe(false);
+  });
+
+  it('preflight failure: no upload or POST, only the SKU lookup is called', async () => {
+    const { call, calls } = setup();
+    await call('imports/save', { products: [simple] });
+    await call('imports/edit', { sku: SKU, edits: { name: { en: '', ar: '' }, price: -5 }, assign: { categoryIds: [77] } });
+    const r = await call('imports/sync', { skus: [SKU] });
+    const rec = r.data[SKU];
+    expect(rec.sync.status).toBe('error');
+    expect(rec.sync.failedStep).toBe('details');
+    expect(rec.sync.error.kind).toBe('validation');
+    expect(Object.keys(rec.sync.error.fieldErrors)).toEqual(['name.en', 'name.ar', 'price']);
+    expect(rec.sync.error.message).toMatch(/name\.en is required/);
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual(['GET /api/merchant/products', 'GET /api/merchant/variants']);
   });
 
   it('uploads images, creates once, then sets price and inventory', async () => {
@@ -258,6 +323,7 @@ describe('Riya → Shopsze sync', () => {
     expect(r.data[SKU].sync.error).toBeNull();
     const order = calls.filter((c) => c.url.includes('/api/merchant/products')).map((c) => `${c.method} ${new URL(c.url).pathname}`);
     expect(order).toEqual([
+      'GET /api/merchant/products',
       'POST /api/merchant/products/physical',
       'PUT /api/merchant/products/321/price',
       'PUT /api/merchant/products/321/inventory',
@@ -326,5 +392,200 @@ describe('Riya → Shopsze sync', () => {
     const list = await call('imports/list');
     expect(list.data[SKU].sync.dirty).toBe(true);
     expect(list.data[SKU].product.price).toBe(55);
+  });
+
+  it('SKU already on Shopsze (no local link) → updates that product, never creates a duplicate', async () => {
+    const { call, calls } = setup({ remote: [{ id: 999, sku: 'OTHER' }, { id: 321, sku: SKU.toLowerCase() }] });
+    await call('imports/save', { products: [simple] });
+    await call('imports/settings/set', { settings: { categoryIds: [12], status: 'draft' } });
+    const r = await call('imports/sync', { skus: [SKU] });
+    expect(r.data[SKU].sync.status).toBe('synced');
+    expect(r.data[SKU].sync.shopszeId).toBe(321);
+    expect(calls.some((c) => c.method === 'POST' && c.url.endsWith('/products/physical'))).toBe(false);
+    expect(calls.some((c) => c.method === 'POST' && c.url.endsWith('/files/upload'))).toBe(false);
+    const lookup = calls.find((c) => c.method === 'GET' && /\/api\/merchant\/products\?/.test(c.url))!;
+    expect(new URL(lookup.url).searchParams.get('search')).toBe(SKU);
+    const put = calls.find((c) => c.method === 'PUT' && new URL(c.url).pathname === '/api/merchant/products/321')!;
+    // Existing category 77 is kept and 12 is appended.
+    expect(put.body.category_ids).toEqual([77, 12]);
+  });
+
+  it('SKU used as a variant SKU of another product -> conflict error, that product is not touched', async () => {
+    const { call, calls } = setup({ remote: [{ id: 321, sku: 'PARENT', variants: [{ sku: SKU }] }] });
+    await call('imports/save', { products: [simple] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    const r = await call('imports/sync', { skus: [SKU] });
+    expect(r.data[SKU].sync.status).toBe('error');
+    expect(r.data[SKU].sync.error.message).toMatch(/variant SKU/);
+    expect(calls.some((c) => c.method === 'PUT' || (c.method === 'POST' && c.url.endsWith('/physical')))).toBe(false);
+  });
+
+  it('lookup pages through partial search hits (per_page=100)', async () => {
+    const partial = Array.from({ length: 100 }, (_, i) => ({ id: 1000 + i, sku: `${SKU}${i}` }));
+    const { call, calls } = setup({ remote: [partial, [{ id: 321, sku: SKU }]] });
+    await call('imports/save', { products: [simple] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    const r = await call('imports/sync', { skus: [SKU] });
+    expect(r.data[SKU].sync.shopszeId).toBe(321);
+    expect(calls.some((c) => c.url.endsWith('/physical'))).toBe(false);
+    expect(new URL(calls.find((c) => /products\?/.test(c.url))!.url).searchParams.get('per_page')).toBe('100');
+  });
+
+  it('SKU found only as a variant SKU (variants endpoint) -> conflict, the other product is never adopted', async () => {
+    const { call, calls } = setup({ remoteVariants: [{ sku: SKU, product_id: 321, product: { id: 321, sku: '', product_type: 'physical' } }] });
+    await call('imports/save', { products: [simple] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    const r = await call('imports/sync', { skus: [SKU] });
+    expect(r.data[SKU].sync.status).toBe('error');
+    expect(r.data[SKU].sync.error.message).toMatch(/variant SKU/);
+    expect(calls.some((c) => c.method === 'PUT' || c.url.endsWith('/physical'))).toBe(false);
+  });
+
+
+  it('SKU belongs to a soft-deleted product -> clear error, nothing created or changed', async () => {
+    const { call, calls } = setup({ remote: [{ id: 321, sku: SKU, deleted_at: '2026-01-01' }] });
+    await call('imports/save', { products: [simple] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    const r = await call('imports/sync', { skus: [SKU] });
+    expect(r.data[SKU].sync.status).toBe('error');
+    expect(r.data[SKU].sync.error.message).toMatch(/deleted/);
+    expect(calls.some((c) => c.method === 'PUT' || c.url.endsWith('/physical'))).toBe(false);
+  });
+
+  it('SKU belongs to a non-physical product -> error, not changed', async () => {
+    const { call, calls } = setup({ remote: [{ id: 321, sku: SKU, product_type: 'digital' }] });
+    await call('imports/save', { products: [simple] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    const r = await call('imports/sync', { skus: [SKU] });
+    expect(r.data[SKU].sync.status).toBe('error');
+    expect(calls.some((c) => c.method === 'PUT')).toBe(false);
+  });
+
+  it('create returns 422 sku taken -> links to the owner and updates it (one POST only)', async () => {
+    const { call, calls } = setup({ createSkuTaken: true });
+    await call('imports/save', { products: [simple] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    const r = await call('imports/sync', { skus: [SKU] });
+    expect(r.data[SKU].sync.status).toBe('synced');
+    expect(r.data[SKU].sync.shopszeId).toBe(321);
+    expect(calls.filter((c) => c.url.endsWith('/physical'))).toHaveLength(1);
+    expect(calls.some((c) => c.method === 'PUT' && new URL(c.url).pathname === '/api/merchant/products/321')).toBe(true);
+  });
+
+  it('linked product deleted on Shopsze (404) -> re-resolves by SKU instead of failing forever', async () => {
+    const { call, calls, kv } = setup({ missing: [555], remote: [{ id: 321, sku: SKU }] });
+    await call('imports/save', { products: [simple] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    const all: any = await kv.get('riyaImports');
+    all[SKU].sync.shopszeId = 555;
+    all[SKU].sync.status = 'synced';
+    await kv.set('riyaImports', all);
+    const r = await call('imports/sync', { skus: [SKU] });
+    expect(r.data[SKU].sync.status).toBe('synced');
+    expect(r.data[SKU].sync.shopszeId).toBe(321);
+    expect(calls.some((c) => c.url.endsWith('/physical'))).toBe(false);
+  });
+
+  it('Arabic-only and look-alike sizes get distinct variant SKUs', () => {
+    const rows = variantRows({
+      ...product,
+      sizes: [
+        { name: { en: '', ar: '\u0635\u063a\u064a\u0631' }, stock: 1, barcode: null },
+        { name: { en: '', ar: '\u0643\u0628\u064a\u0631' }, stock: 1, barcode: null },
+        { name: { en: 'S/M', ar: '' }, stock: 1, barcode: null },
+        { name: { en: 'SM', ar: '' }, stock: 1, barcode: null },
+      ] as any,
+    });
+    const skus = rows.map((r) => r.sku.toUpperCase());
+    expect(new Set(skus).size).toBe(skus.length);
+  });
+
+  it('search hit with a different SKU (partial match) still creates', async () => {
+    const { call, calls } = setup({ remote: [{ id: 999, sku: `${SKU}-X` }] });
+    await call('imports/save', { products: [simple] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    await call('imports/sync', { skus: [SKU] });
+    expect(calls.some((c) => c.method === 'POST' && c.url.endsWith('/products/physical'))).toBe(true);
+  });
+
+  it('update appends assigned categories to the current ones without duplicates', async () => {
+    const { call, calls } = setup();
+    await call('imports/save', { products: [simple] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    await call('imports/sync', { skus: [SKU] });
+    await call('imports/assign', { skus: [SKU], set: { categoryIds: [77, 15] } });
+    const before = calls.length;
+    await call('imports/sync', { skus: [SKU] });
+    const put = calls.slice(before).find((c) => c.method === 'PUT' && new URL(c.url).pathname === '/api/merchant/products/321')!;
+    expect(put.body.category_ids).toEqual([77, 15]);
+  });
+
+  it('startup releases products left on "syncing" by a killed worker', async () => {
+    const { call, bg, kv } = setup();
+    await call('imports/save', { products: [simple] });
+    const all: any = await kv.get('riyaImports');
+    all[SKU].sync.status = 'syncing';
+    all[SKU].sync.shopszeId = 321;
+    await kv.set('riyaImports', all);
+    expect(await bg.recoverInterrupted()).toBe(1);
+    const list = await call('imports/list');
+    expect(list.data[SKU].sync.status).toBe('partial');
+    expect(list.data[SKU].sync.error.message).toMatch(/interrupted/);
+  });
+
+  it('data re-grabbed from Riya during a send is kept and marked dirty', async () => {
+    const { call, calls } = setup();
+    await call('imports/save', { products: [simple] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    // Re-grab with a new price right when the create call happens.
+    const sending = call('imports/sync', { skus: [SKU] });
+    await new Promise((r) => setTimeout(r, 0));
+    while (!calls.some((c) => c.url.endsWith('/physical'))) await new Promise((r) => setTimeout(r, 0));
+    await call('imports/save', { products: [{ ...simple, price: 999 }] });
+    await sending;
+    const list = await call('imports/list');
+    expect(list.data[SKU].product.price).toBe(999);
+    expect(list.data[SKU].sync.status).toBe('synced');
+    expect(list.data[SKU].sync.dirty).toBe(true);
+  });
+
+  it('variants created with the old SKU scheme ("S/M" -> "SM") are updated, not duplicated', async () => {
+    const sized = { ...product, sizes: [{ name: { en: 'S/M', ar: '' }, stock: 2, barcode: null }, { name: { en: 'L', ar: '' }, stock: 1, barcode: null }] };
+    const { call, calls, kv } = setup({
+      existingVariants: [
+        { id: 700, sku: `${SKU}-SM`, values: [{ id: 1 }] },
+        { id: 701, sku: `${SKU}-L`, values: [{ id: 1 }] },
+      ],
+    });
+    await call('imports/save', { products: [sized] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    const all: any = await kv.get('riyaImports');
+    all[SKU].sync.shopszeId = 321;
+    all[SKU].sync.status = 'synced';
+    await kv.set('riyaImports', all);
+    await call('imports/sync', { skus: [SKU] });
+    const puts = calls.filter((c) => c.method === 'PUT' && c.url.includes('/product-variants/')).map((c) => c.url.split('/').pop());
+    expect(puts.sort()).toEqual(['700', '701']);
+    expect(calls.some((c) => c.method === 'POST' && c.url.endsWith('/321/variants'))).toBe(false);
+  });
+
+  it('bulk popup: one assign call sets categories, collections, brand, status and dimensions together (and resets others)', async () => {
+    const { call } = setup();
+    const other = { ...simple, sku: `${SKU}-B` };
+    await call('imports/save', { products: [simple, other] });
+    await call('imports/assign', { skus: [SKU, other.sku], set: { brandId: 3 } });
+    const r = await call('imports/assign', {
+      skus: [SKU, other.sku],
+      set: { categoryIds: [12, 13], collectionIds: [5], status: 'published', dimensions: { weight: 1, length: 2, width: 3, height: 4 } },
+      clear: ['brandId'],
+    });
+    for (const sku of [SKU, other.sku]) {
+      expect(r.data[sku].assign).toEqual({
+        categoryIds: [12, 13],
+        collectionIds: [5],
+        status: 'published',
+        dimensions: { weight: 1, length: 2, width: 3, height: 4 },
+      });
+    }
   });
 });

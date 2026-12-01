@@ -16,7 +16,8 @@ export interface ApiClientOptions {
   getToken: () => Promise<string | null>;
   getLang: () => Promise<Lang>;
   /** Called on any 401 from an authenticated call, before the error is thrown. */
-  onUnauthorized?: () => Promise<void>;
+  /** Called on 401 with the token that was used (null = none), so a stale request cannot log out a newer session. */
+  onUnauthorized?: (usedToken: string | null) => Promise<void>;
 }
 
 export interface RequestOptions {
@@ -27,7 +28,12 @@ export interface RequestOptions {
   auth?: boolean;
   /** Override Accept-Language for this call. */
   lang?: Lang;
+  /** Abort after this many ms (default REQUEST_TIMEOUT_MS). */
+  timeoutMs?: number;
 }
+
+export const REQUEST_TIMEOUT_MS = 60_000;
+export const UPLOAD_TIMEOUT_MS = 300_000;
 
 /** The one HTTP client used for every Shopsze call (runs in the background service worker). */
 export class ApiClient {
@@ -51,10 +57,12 @@ export class ApiClient {
       Accept: 'application/json',
       'Accept-Language': options.lang ?? (await this.opts.getLang()),
     };
+    let usedToken: string | null = null;
     if (auth) {
       const token = await this.opts.getToken();
+      usedToken = token;
       if (!token) {
-        if (this.opts.onUnauthorized) await this.opts.onUnauthorized();
+        if (this.opts.onUnauthorized) await this.opts.onUnauthorized(null);
         throw new ApiError({ kind: 'unauthorized', status: 401, message: 'Not logged in', fieldErrors: {} });
       }
       headers.Authorization = `Bearer ${token}`;
@@ -69,7 +77,8 @@ export class ApiClient {
 
     let res: Response;
     try {
-      res = await this.opts.fetch(this.buildUrl(path, options.query), { method, headers, body });
+      // Like the dashboard's axios timeout: a hung request must not keep the worker (and the row) busy forever.
+      res = await this.opts.fetch(this.buildUrl(path, options.query), { method, headers, body, signal: AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS) });
     } catch (e) {
       throw new ApiError({
         kind: 'network',
@@ -91,7 +100,7 @@ export class ApiClient {
 
     if (!res.ok || (json && json.success === false)) {
       const status = res.ok ? 422 : res.status;
-      if (status === 401 && auth && this.opts.onUnauthorized) await this.opts.onUnauthorized();
+      if (status === 401 && auth && this.opts.onUnauthorized) await this.opts.onUnauthorized(usedToken);
       throw new ApiError({
         kind: res.ok ? 'validation' : kindForStatus(status),
         status,
@@ -115,7 +124,8 @@ export class ApiClient {
     return this.request<T>('DELETE', path, { ...opts, body });
   }
   upload<T = any>(path: string, form: FormData, opts?: RequestOptions) {
-    return this.request<T>('POST', path, { ...opts, form });
+    // Big images on slow links: allow much longer than a JSON call.
+    return this.request<T>('POST', path, { timeoutMs: UPLOAD_TIMEOUT_MS, ...opts, form });
   }
 }
 

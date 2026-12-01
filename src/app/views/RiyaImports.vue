@@ -2,14 +2,15 @@
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
 import { send } from '../../shared/messages';
 import { KEYS } from '../../shared/storage';
-import { effectiveProduct, productKind, variantRows, type Dimensions, type ImportAssign, type ImportRecord, type ImportSettings } from '../../shared/riya/sync';
+import { effectiveProduct, productKind, variantRows, type ImportAssign, type ImportRecord, type ImportSettings } from '../../shared/riya/sync';
 import { hasRequiredDimensions } from '../../shared/api/products';
 import type { ApiErrorInfo } from '../../shared/api/errors';
 import type { LookupKind } from '../../shared/api/products';
-import { t, loc, type MsgKey } from '../../ui/i18n';
+import { t, loc, tParts, joinList, fieldLabel, type MsgKey } from '../../ui/i18n';
 import { describeError, infoOf } from '../../ui/errors';
 import { useLookups } from '../../ui/useLookups';
 import IdChecks from './IdChecks.vue';
+import BulkAssignDialog from './BulkAssignDialog.vue';
 import ImportEditor from './ImportEditor.vue';
 
 const emit = defineEmits<{ (e: 'edit', id: number): void }>();
@@ -25,15 +26,10 @@ const notice = ref('');
 const editing = ref<ImportRecord | null>(null);
 const { lookups, load } = useLookups();
 
-// ---------- bulk "set" panel ----------
-type BulkKind = 'categories' | 'collections' | 'brand' | 'status' | 'dimensions';
-const bulk = ref<BulkKind | null>(null);
-const bulkIds = ref<number[]>([]);
-const bulkBrand = ref<string>('none');
-const bulkStatus = ref<'draft' | 'published'>('draft');
+// ---------- bulk assign popup (categories, collections, brand, status, weight & size in one go) ----------
+const bulkOpen = ref(false);
+const bulkBusy = ref(false);
 const DIM_KEYS = ['weight', 'length', 'width', 'height'] as const;
-const bulkDims = ref<Dimensions>({ weight: null, length: null, width: null, height: null });
-const numIn = (v: string) => (v === '' ? null : Number(v));
 
 const list = computed(() => {
   const q = filter.value.trim().toLowerCase();
@@ -47,7 +43,11 @@ const labelMap = computed(() => {
   const m = (k: LookupKind) => new Map(lookups[k].items.map((i) => [i.id, loc(i.label)]));
   return { categories: m('categories'), collections: m('collections'), brands: m('brands') };
 });
-const names = (ids: number[], kind: 'categories' | 'collections') => ids.map((id) => labelMap.value[kind].get(id) ?? `#${id}`).join('، ');
+const names = (ids: number[], kind: 'categories' | 'collections') => joinList(ids.map((id) => labelMap.value[kind].get(id) ?? `#${id}`));
+const willUpdate = computed(() => tParts('willUpdate', 'id'));
+/** Bulk send progress ("Sending 2 of 5…") and the product being sent right now. */
+const progress = ref<{ i: number; n: number } | null>(null);
+const sendingSku = ref<string | null>(null);
 
 async function refresh() {
   try {
@@ -108,37 +108,26 @@ function showNotice(text: string) {
   noticeTimer = setTimeout(() => (notice.value = ''), 5000);
 }
 
-function openBulk(kind: BulkKind) {
-  bulk.value = bulk.value === kind ? null : kind;
-  bulkIds.value = [];
-  bulkBrand.value = 'none';
-  bulkStatus.value = 'draft';
-  bulkDims.value = { weight: null, length: null, width: null, height: null };
+function openBulk() {
+  if (selected.value.size === 0) return;
   notice.value = '';
+  bulkOpen.value = true;
 }
 
-async function applyBulk(clear = false) {
-  if (!bulk.value || selected.value.size === 0) return;
+async function applyBulk(v: { set: ImportAssign; clear: (keyof ImportAssign)[]; changed: string[] }) {
+  if (selected.value.size === 0) return;
   const skus = [...selected.value];
-  const key: keyof ImportAssign = (
-    { categories: 'categoryIds', collections: 'collectionIds', brand: 'brandId', status: 'status', dimensions: 'dimensions' } as const
-  )[bulk.value];
-  let set: ImportAssign = {};
-  if (!clear) {
-    if (bulk.value === 'categories') set = { categoryIds: bulkIds.value };
-    else if (bulk.value === 'collections') set = { collectionIds: bulkIds.value };
-    else if (bulk.value === 'brand') set = { brandId: bulkBrand.value === 'none' ? null : Number(bulkBrand.value) };
-    else if (bulk.value === 'dimensions') set = { dimensions: { ...bulkDims.value } };
-    else set = { status: bulkStatus.value };
-  }
+  bulkBusy.value = true;
   try {
-    records.value = await send('imports/assign', { skus, set, clear: clear ? [key] : [] });
-    const what = t(({ categories: 'categories', collections: 'collections', brand: 'brand', status: 'status', dimensions: 'dimensions' } as const)[bulk.value]);
-    showNotice(t(clear ? 'bulkReset' : 'bulkApplied', { what, n: skus.length }));
-    bulk.value = null;
+    records.value = await send('imports/assign', { skus, set: v.set, clear: v.clear });
+    const what = joinList(v.changed.map((c) => t(c as MsgKey)));
+    showNotice(t('bulkApplied', { what, n: skus.length }));
+    bulkOpen.value = false;
     selected.value = new Set(); // done with these products: clear the selection
   } catch (e) {
     error.value = infoOf(e);
+  } finally {
+    bulkBusy.value = false;
   }
 }
 
@@ -156,7 +145,9 @@ async function sync(skus: string[]) {
   error.value = null;
   try {
     // One product per message keeps each service-worker task short (MV3 can stop long-running workers).
-    for (const sku of skus) {
+    for (const [i, sku] of skus.entries()) {
+      progress.value = { i: i + 1, n: skus.length };
+      sendingSku.value = sku;
       records.value = await send('imports/sync', { skus: [sku] });
       if (records.value[sku]?.sync.error?.kind === 'unauthorized') break;
     }
@@ -164,6 +155,8 @@ async function sync(skus: string[]) {
     error.value = infoOf(e);
   } finally {
     busy.value = false;
+    progress.value = null;
+    sendingSku.value = null;
   }
 }
 async function remove(skus: string[]) {
@@ -172,7 +165,7 @@ async function remove(skus: string[]) {
 }
 
 function statusClass(r: ImportRecord) {
-  return { synced: 'ok', error: 'err', partial: 'warn', syncing: '', new: '' }[r.sync.status];
+  return { synced: 'ok', error: 'err', partial: 'warn', syncing: 'info', new: 'gray' }[r.sync.status];
 }
 function fmt(n: number | null) {
   return n === null ? '—' : n.toLocaleString(undefined, { maximumFractionDigits: 2 });
@@ -186,8 +179,9 @@ function fmt(n: number | null) {
     <section class="card stack">
       <h2>{{ t('sendSettings') }}</h2>
       <p class="muted small" style="margin: 0">{{ t('defaultsHelp') }}</p>
-      <div>
-        <div class="small" style="font-weight: 600">{{ t('targetCategories') }}</div>
+      <div role="group" aria-labelledby="ri-cat-label">
+        <div id="ri-cat-label" class="small" style="font-weight: 600">{{ t('targetCategories') }}</div>
+        <p class="note" style="margin-block-end: 4px">{{ t('categoriesAppendNote') }}</p>
         <p v-if="lookups.categories.loading" class="muted">{{ t('loading') }}</p>
         <div v-else-if="lookups.categories.error" class="alert err">
           {{ describeError(lookups.categories.error) }}
@@ -195,11 +189,13 @@ function fmt(n: number | null) {
         </div>
         <IdChecks v-else v-model="settings.categoryIds" :items="lookups.categories.items" />
       </div>
-      <div class="row">
-        <span class="small" style="font-weight: 600">{{ t('sendAs') }}</span>
-        <label class="row"><input v-model="settings.status" type="radio" value="draft" /> {{ t('draft') }}</label>
-        <label class="row"><input v-model="settings.status" type="radio" value="published" /> {{ t('published') }}</label>
-      </div>
+      <fieldset class="group">
+        <legend>{{ t('sendAs') }}</legend>
+        <div class="row">
+          <label class="row"><input v-model="settings.status" type="radio" value="draft" /> {{ t('draft') }}</label>
+          <label class="row"><input v-model="settings.status" type="radio" value="published" /> {{ t('published') }}</label>
+        </div>
+      </fieldset>
       <div>
         <div class="small" style="font-weight: 600">{{ t('variantsSettings') }}</div>
         <p class="muted small" style="margin: 2px 0 8px">{{ t('variantsSettingsHelp') }}</p>
@@ -235,52 +231,32 @@ function fmt(n: number | null) {
       <div class="row spread">
         <input v-model="filter" type="search" :placeholder="t('filterImports')" :aria-label="t('filterImports')" style="max-width: 320px" />
         <div class="row">
-          <button class="primary" :disabled="busy || selected.size === 0" @click="sync([...selected])">{{ t('sendSelected', { n: selected.size }) }}</button>
+          <button class="primary" :disabled="busy || selected.size === 0" :aria-busy="progress ? 'true' : undefined" @click="sync([...selected])">
+            <template v-if="progress"><span class="spinner" aria-hidden="true"></span>{{ t('sendingProgress', { i: progress.i, n: progress.n }) }}</template>
+            <template v-else>{{ t('sendSelected', { n: selected.size }) }}</template>
+          </button>
           <button class="danger" :disabled="busy || selected.size === 0" @click="remove([...selected])">{{ t('removeSelected') }}</button>
         </div>
       </div>
 
-      <!-- Bulk set toolbar -->
+      <!-- Bulk assign: one button, one popup -->
       <div class="row bulkbar">
         <span class="small" style="font-weight: 600">{{ t('forSelected', { n: selected.size }) }}</span>
-        <button :disabled="selected.size === 0" :class="{ active: bulk === 'categories' }" @click="openBulk('categories')">{{ t('setCategories') }}</button>
-        <button :disabled="selected.size === 0" :class="{ active: bulk === 'collections' }" @click="openBulk('collections')">{{ t('setCollections') }}</button>
-        <button :disabled="selected.size === 0" :class="{ active: bulk === 'brand' }" @click="openBulk('brand')">{{ t('setBrand') }}</button>
-        <button :disabled="selected.size === 0" :class="{ active: bulk === 'status' }" @click="openBulk('status')">{{ t('setStatus') }}</button>
-        <button :disabled="selected.size === 0" :class="{ active: bulk === 'dimensions' }" @click="openBulk('dimensions')">{{ t('setDimensions') }}</button>
+        <button class="primary-soft" :disabled="selected.size === 0 || busy" @click="openBulk">{{ t('bulkOpen') }}</button>
+        <span v-if="selected.size === 0" class="muted small">{{ t('bulkSelectHint') }}</span>
       </div>
+      <div v-if="progress" class="sr-only" role="status" aria-live="polite">{{ t('sendingProgress', { i: progress.i, n: progress.n }) }}</div>
       <div v-if="notice" class="alert ok" role="status">✓ {{ notice }}</div>
-      <div v-if="bulk && selected.size" class="card stack bulkpanel">
-        <template v-if="bulk === 'categories' || bulk === 'collections'">
-          <IdChecks v-model="bulkIds" :items="lookups[bulk].items" />
-          <p v-if="lookups[bulk].loading" class="muted small">{{ t('loading') }}</p>
-        </template>
-        <label v-else-if="bulk === 'brand'" class="field" style="max-width: 360px">
-          <span>{{ t('brand') }}</span>
-          <select v-model="bulkBrand">
-            <option value="none">{{ t('none') }}</option>
-            <option v-for="b in lookups.brands.items" :key="b.id" :value="String(b.id)">{{ loc(b.label) }}</option>
-          </select>
-        </label>
-        <template v-else-if="bulk === 'dimensions'">
-          <p class="muted small" style="margin: 0">{{ t('dimsHint') }}</p>
-          <div class="grid4">
-            <label v-for="k in DIM_KEYS" :key="k" class="field">
-              <span>{{ t(k) }}</span>
-              <input :value="bulkDims[k] ?? ''" type="number" min="0" step="0.01" @input="bulkDims[k] = numIn(($event.target as HTMLInputElement).value)" />
-            </label>
-          </div>
-        </template>
-        <div v-else class="row">
-          <label class="row"><input v-model="bulkStatus" type="radio" value="draft" /> {{ t('draft') }}</label>
-          <label class="row"><input v-model="bulkStatus" type="radio" value="published" /> {{ t('published') }}</label>
-        </div>
-        <div class="row">
-          <button class="primary" @click="applyBulk(false)">{{ t('applyToSelected', { n: selected.size }) }}</button>
-          <button @click="applyBulk(true)">{{ t('resetToDefault') }}</button>
-          <button class="link" @click="bulk = null">{{ t('cancel') }}</button>
-        </div>
-      </div>
+      <BulkAssignDialog
+        :open="bulkOpen"
+        :count="selected.size"
+        :categories="lookups.categories"
+        :collections="lookups.collections"
+        :brands="lookups.brands"
+        :busy="bulkBusy"
+        @apply="applyBulk"
+        @close="bulkOpen = false"
+      />
 
       <p v-if="list.length === 0" class="muted">{{ t('noImports') }}</p>
       <div v-else style="overflow-x: auto">
@@ -330,21 +306,32 @@ function fmt(n: number | null) {
               </td>
               <td>{{ effectiveProduct(r).totalStock ?? '—' }}</td>
               <td>
-                <span class="badge" :class="statusClass(r)">{{ t(('st_' + r.sync.status) as MsgKey) }}</span>
-                <div v-if="r.sync.shopszeId" class="small muted">{{ t('shopszeId') }}: {{ r.sync.shopszeId }}</div>
+                <span class="badge" :class="statusClass(r)">
+                  <span v-if="r.sync.status === 'syncing' || sendingSku === r.product.sku" class="spinner" aria-hidden="true"></span>
+                  {{ t(('st_' + (sendingSku === r.product.sku ? 'syncing' : r.sync.status)) as MsgKey) }}
+                </span>
+                <div class="small muted">
+                  <template v-if="r.sync.shopszeId">{{ willUpdate[0] }}<bdi dir="ltr">#{{ r.sync.shopszeId }}</bdi>{{ willUpdate[1] }}</template>
+                  <template v-else>{{ t('willCreate') }}</template>
+                </div>
                 <div v-if="r.sync.dirty" class="small" style="color: var(--warn)">{{ t('changedOnRiya') }}</div>
                 <div v-if="r.sync.error" class="small" :style="{ color: r.sync.status === 'synced' ? 'var(--warn)' : 'var(--danger)' }">
                   <template v-if="r.sync.failedStep">{{ t('failedAt', { step: t(('step_' + r.sync.failedStep) as MsgKey) }) }} — </template>
                   {{ describeError(r.sync.error) }}
                   <ul v-if="Object.keys(r.sync.error.fieldErrors).length" style="margin: 4px 0; padding-inline-start: 16px">
-                    <li v-for="(msgs, field) in r.sync.error.fieldErrors" :key="field"><span class="ltr">{{ field }}</span>: {{ msgs.join(' ') }}</li>
+                    <li v-for="(msgs, field) in r.sync.error.fieldErrors" :key="field">{{ fieldLabel(String(field)) }}: {{ msgs.join(' ') }}</li>
                   </ul>
                 </div>
               </td>
               <td class="nowrap">
                 <div class="row">
-                  <button :disabled="busy || r.sync.status === 'syncing'" @click="sync([r.product.sku])">
-                    {{ r.sync.status === 'synced' ? t('resend2') : r.sync.status === 'new' ? t('sendOne') : t('retryStep') }}
+                  <button
+                    :disabled="busy || r.sync.status === 'syncing'"
+                    :aria-busy="sendingSku === r.product.sku ? 'true' : undefined"
+                    @click="sync([r.product.sku])"
+                  >
+                    <span v-if="sendingSku === r.product.sku" class="spinner" aria-hidden="true"></span>
+                    {{ sendingSku === r.product.sku ? t('st_syncing') : r.sync.status === 'synced' ? t('resend2') : r.sync.status === 'new' ? t('sendOne') : t('retryStep') }}
                   </button>
                   <button :disabled="busy || r.sync.status === 'syncing'" @click="editing = r">{{ t('edit') }}</button>
                   <button v-if="r.sync.shopszeId" class="link small" @click="emit('edit', r.sync.shopszeId)">{{ t('openInShopsze') }}</button>
@@ -362,7 +349,6 @@ function fmt(n: number | null) {
 </template>
 
 <style>
-.bulkbar button.active { background: var(--primary-soft); color: var(--primary); border-color: var(--primary); }
-.bulkpanel { background: var(--bg); }
+.bulkbar button.primary-soft { background: var(--primary-soft); color: var(--primary); border-color: var(--primary); font-weight: 600; }
 .chips { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 2px; }
 </style>

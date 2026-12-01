@@ -37,10 +37,10 @@ async function logout() {
     <header class="row spread header">
       <div class="row">
         <h1>{{ t('appName') }}</h1>
-        <nav v-if="state?.session" class="tabs">
-          <a href="#/imports" :class="{ active: route.name === 'imports' }">{{ t('imports') }}</a>
-          <a href="#/products" :class="{ active: route.name === 'products' || route.name === 'edit' }">{{ t('products') }}</a>
-          <a href="#/products/new" :class="{ active: route.name === 'new' }">{{ t('newProduct') }}</a>
+        <nav v-if="state?.session" class="tabs" :aria-label="t('appName')">
+          <a href="#/imports" :class="{ active: route.name === 'imports' }" :aria-current="route.name === 'imports' ? 'page' : undefined">{{ t('imports') }}</a>
+          <a href="#/products" :class="{ active: route.name === 'products' || route.name === 'edit' }" :aria-current="route.name === 'products' || route.name === 'edit' ? 'page' : undefined">{{ t('products') }}</a>
+          <a href="#/products/new" :class="{ active: route.name === 'new' }" :aria-current="route.name === 'new' ? 'page' : undefined">{{ t('newProduct') }}</a>
         </nav>
       </div>
       <div class="row">

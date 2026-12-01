@@ -1,6 +1,6 @@
 import type { ApiClient } from './client';
 import { dataOf, listOf } from './client';
-import { isActiveItem, numOrNull, relativeFilePath, type I18n } from './products';
+import { isActiveItem, numOrNull, productRef, relativeFilePath, type I18n } from './products';
 
 /**
  * Variants for "alternative" physical products, built the same way as the merchant
@@ -127,13 +127,22 @@ export function buildVariantPayload(v: VariantInput, optionsByAttribute: Map<num
       .filter((a): a is Record<string, unknown> => a !== null),
     media: (v.media ?? []).map((m) => ({ ...m, path: relativeFilePath(m.path) })).filter((m) => m.path),
   };
-  if (v.id) body.id = v.id;
   return body;
 }
 
-/** POST /api/merchant/products/{id}/variants — creates new / updates (with id) in one call. */
+/** PUT /api/merchant/product-variants/{id} — dashboard buildVariantUpdatePayload (empty strings → null). */
+export async function updateVariant(client: ApiClient, variantId: number, body: Record<string, unknown>) {
+  const { id: _omit, ...rest } = body;
+  return client.put(
+    `/api/merchant/product-variants/${variantId}`,
+    { ...rest, barcode: String(rest.barcode ?? '').trim() || null, lot_number: String(rest.lot_number ?? '').trim() || null },
+    { lang: 'en' },
+  );
+}
+
+/** POST /api/merchant/products/{id}/variants — creates NEW variants only (dashboard never sends ids here). */
 export async function saveVariants(client: ApiClient, productId: number, body: Record<string, unknown>[]): Promise<{ id: number; sku: string }[]> {
-  const env = await client.post(`/api/merchant/products/${productId}/variants`, body, { lang: 'en' });
+  const env = await client.post(`/api/merchant/products/${await productRef(client, productId)}/variants`, body, { lang: 'en' });
   const d: any = dataOf(env);
   const list: any[] = Array.isArray(d) ? d : Array.isArray(d?.items) ? d.items : Array.isArray(d?.variants) ? d.variants : [];
   return list.map((x) => ({ id: Number(x?.id), sku: String(x?.sku ?? '') })).filter((x) => x.id > 0);

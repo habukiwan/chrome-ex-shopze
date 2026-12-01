@@ -1,10 +1,13 @@
 import type { ApiClient } from '../api/client';
-import { toErrorInfo, type ApiErrorInfo } from '../api/errors';
+import { ApiError, errorsFor, toErrorInfo, type ApiErrorInfo } from '../api/errors';
 import {
   createPhysical,
   emptyDetails,
   emptyInventory,
+  findProductBySku,
+  normSku,
   loadProduct,
+  mergeIds,
   publishBlockers,
   updateDetails,
   updateInventory,
@@ -22,10 +25,22 @@ import {
   loadAttributes,
   loadWarehouses,
   saveVariants,
+  updateVariant,
   type OptionInfo,
 } from '../api/variants';
 import { SHORT_DESCRIPTION_MAX, type Lang } from '../config';
 import { htmlToText, mergeScraped, type ScrapedProduct } from './parse';
+import { sanitizeHtml } from '../sanitize';
+import {
+  dedupeIssues,
+  issueText,
+  issuesToFieldErrors,
+  validateDetails,
+  validateInventory,
+  validatePrice,
+  validateVariants,
+  type Issue,
+} from '../validation';
 
 export type SyncStep = 'images' | 'details' | 'price' | 'inventory' | 'variants' | 'publish';
 
@@ -125,22 +140,37 @@ export interface VariantRow {
   color: I18n | null;
   stock: number;
   barcode: string;
+  /** SKU produced by the previous scheme, so variants created before the change are updated, not duplicated. */
+  legacySku: string;
+}
+
+function legacySkuPart(s: string): string {
+  return s.trim().replace(/\s+/g, '-').replace(/[^\w.-]/g, '').toUpperCase() || 'X';
 }
 
 function skuPart(s: string): string {
-  return s.trim().replace(/\s+/g, '-').replace(/[^\w.-]/g, '').toUpperCase() || 'X';
+  // Unicode-aware: Arabic size names and digits survive; "/" becomes "-" so "1/2" ≠ "12".
+  return s.trim().replace(/[\s/]+/g, '-').replace(/[^\p{L}\p{N}.-]/gu, '').toUpperCase() || 'X';
 }
 
 /** One variant per Riya size (with the page's colour as a second attribute). */
 export function variantRows(p: ScrapedProduct): VariantRow[] {
   const sizes = p.sizes ?? [];
   const color = p.color?.name ?? null;
+  const used = new Set<string>();
+  const unique = (base: string) => {
+    let sku = base;
+    for (let n = 2; used.has(sku.toUpperCase()); n++) sku = `${base}-${n}`;
+    used.add(sku.toUpperCase());
+    return sku;
+  };
   return sizes.map((s) => ({
     name: {
       en: [color?.en, s.name.en || s.name.ar].filter(Boolean).join(' - '),
       ar: [color?.ar || color?.en, s.name.ar || s.name.en].filter(Boolean).join(' - '),
     },
-    sku: `${p.sku}-${skuPart(s.name.en || s.name.ar)}`,
+    sku: unique(`${p.sku}-${skuPart(s.name.en || s.name.ar)}`),
+    legacySku: `${p.sku}-${legacySkuPart(s.name.en || s.name.ar)}`,
     size: s.name,
     color,
     stock: Math.max(0, s.stock ?? 0),
@@ -195,7 +225,7 @@ function truncate(s: string, max: number): string {
 /** Riya title → name, Riya description → description; short_description = plain text of it. */
 export function riyaTexts(p: ScrapedProduct): Pick<ProductDetailsForm, 'name' | 'description' | 'short_description'> {
   const name = fillBoth(p.name);
-  const descHtml = fillBoth(p.description);
+  const descHtml = fillBoth({ en: sanitizeHtml(p.description.en), ar: sanitizeHtml(p.description.ar) });
   const description = { en: descHtml.en || name.en, ar: descHtml.ar || name.ar };
   const short_description = {
     en: truncate(htmlToText(description.en), SHORT_DESCRIPTION_MAX),
@@ -229,7 +259,8 @@ export function detailsForUpdate(rec: ImportRecord, loaded: ProductDetailsForm, 
   return {
     ...loaded,
     ...textsFor(rec),
-    category_ids: a.categoryIds ?? (loaded.category_ids.length ? loaded.category_ids : [...settings.categoryIds]),
+    // Append: keep the product's current Shopsze categories and add the chosen ones (no duplicates).
+    category_ids: mergeIds(loaded.category_ids, a.categoryIds ?? settings.categoryIds),
     collection_ids: a.collectionIds ?? loaded.collection_ids,
     brand_id: a.brandId !== undefined ? a.brandId : loaded.brand_id,
     // Draft wanted → draft now. Published wanted → keep current status; the publish step flips it.
@@ -250,6 +281,75 @@ export function inventoryFor(p: ScrapedProduct, base: InventoryForm = emptyInven
     width: pick('width'),
     height: pick('height'),
   };
+}
+
+/**
+ * Checks an import against the backend rules before any upload / POST. Pure.
+ * Not flagged here: compare-at <= price (the price step drops it, Riya often repeats the price)
+ * and missing dimensions for publishing (saved as draft with a warning instead).
+ */
+export function preflightImport(rec: ImportRecord, settings: ImportSettings): Issue[] {
+  const p = effectiveProduct(rec);
+  const isNew = rec.sync.shopszeId === null;
+  const isAlt = productKind(rec) === 'alternative';
+  const texts = textsFor(rec);
+  const out: Issue[] = [];
+
+  const details = validateDetails(
+    {
+      name: texts.name,
+      description: texts.description,
+      category_ids: effectiveCategoryIds(rec, settings),
+      media: p.images.map((src) => ({ file_path: src })),
+    },
+    { create: isNew },
+  );
+  // Categories and images are only sent on create (update appends categories / keeps media).
+  out.push(...(isNew ? details : details.filter((i) => i.field !== 'category_ids' && !i.field.startsWith('media'))));
+
+  // Price is needed for a new product and for variant prices; an update of a product that turns out
+  // to have its own variants on Shopsze does not send a price, so it is checked at the price step.
+  if (p.price === null) {
+    if (isNew || isAlt) out.push({ section: 'price', field: 'price', code: 'required' });
+  } else if (!Number.isFinite(p.price)) out.push({ section: 'price', field: 'price', code: 'number' });
+  else if (p.price < 0) out.push({ section: 'price', field: 'price', code: 'min0' });
+  // A compare-at price typed by the user must follow the server rule; only Riya's own value is dropped silently.
+  const editedCmp = rec.edits?.compareAtPrice;
+  if (editedCmp !== undefined && editedCmp !== null && p.price !== null) {
+    out.push(...validatePrice({ price: p.price, compare_at_price: editedCmp }, { simple: !isAlt }).filter((i) => i.field === 'compare_at_price'));
+  }
+
+  const dims = rec.assign?.dimensions;
+  out.push(
+    ...validateInventory({
+      sku: p.sku,
+      barcode: p.barcode ?? '',
+      total_stock: isAlt ? null : p.totalStock,
+      weight: dims?.weight ?? null,
+      length: dims?.length ?? null,
+      width: dims?.width ?? null,
+      height: dims?.height ?? null,
+    }),
+  );
+
+  if (isAlt) {
+    const prices = variantPrices(p);
+    out.push(
+      ...validateVariants(
+        variantRows(p).map((r) => ({
+          name: r.name,
+          sku: r.sku,
+          // Resolved from the store's warehouses at the variants step when not chosen.
+          warehouseId: settings.warehouseId ?? undefined,
+          price: prices.price,
+          salePrice: prices.salePrice,
+          quantity: r.stock,
+          attributeCount: 1,
+        })),
+      ).filter((i) => !(i.code === 'required' && /^variants\.\d+\.price$/.test(i.field) && p.price === null)),
+    );
+  }
+  return dedupeIssues(out);
 }
 
 export interface SyncDeps {
@@ -310,7 +410,32 @@ async function variantSetup(deps: SyncDeps, settings: ImportSettings, needColor:
  * Each call runs only after the previous one succeeded. Partially sent products continue from the
  * failed step and are never created twice.
  */
-export async function syncImport(deps: SyncDeps, sku: string, settings: ImportSettings): Promise<ImportRecord> {
+const NOT_DONE = () => ({ details: false, price: false, inventory: false, variants: false, publish: false });
+
+/**
+ * Links `rec` to the Shopsze product that already owns its SKU (SKU is unique per store), so the send
+ * updates it instead of creating a duplicate. Returns true when linked; throws on a real conflict.
+ */
+async function linkBySku(deps: SyncDeps, rec: ImportRecord): Promise<boolean> {
+  const sku = rec.product.sku;
+  const hit = await findProductBySku(deps.client, sku);
+  if (!hit) return false;
+  if (hit.deleted) throw new Error(`SKU ${sku} belongs to deleted Shopsze product #${hit.id}. Restore it (or delete it permanently) in Shopsze, then send again.`);
+  if (hit.productType !== 'physical') throw new Error(`SKU ${sku} is used by a ${hit.productType} product (#${hit.id}) on Shopsze. It was not changed.`);
+  if (hit.via === 'variant') {
+    throw new Error(`SKU ${sku} is already a variant SKU of Shopsze product #${hit.id}${hit.ownSku ? ` (${hit.ownSku})` : ''}. It was not changed.`);
+  }
+  rec.sync.shopszeId = hit.id;
+  rec.sync.done = NOT_DONE();
+  rec.sync.variantIds = {};
+  return true;
+}
+
+function isFieldTaken(e: unknown, field: string): boolean {
+  return e instanceof ApiError && e.toInfo().kind === 'validation' && errorsFor(e.toInfo().fieldErrors, field).length > 0;
+}
+
+export async function syncImport(deps: SyncDeps, sku: string, settings: ImportSettings, attempt = 0): Promise<ImportRecord> {
   const found = await deps.getRecord(sku);
   if (!found) throw new Error(`No imported product with SKU ${sku}`);
   let rec: ImportRecord = structuredClone(found);
@@ -328,8 +453,26 @@ export async function syncImport(deps: SyncDeps, sku: string, settings: ImportSe
   rec.sync.failedStep = null;
   await save();
 
-  let step: SyncStep = 'images';
+  let step: SyncStep = 'details';
   try {
+    // SKU is unique: if no local link, look the SKU up on Shopsze and update that product instead of creating a duplicate.
+    if (rec.sync.shopszeId === null && (await linkBySku(deps, rec))) await save();
+
+    // Check everything against the backend rules before uploading or creating anything.
+    const issues = preflightImport(rec, settings);
+    if (issues.length) {
+      rec.sync.status = rec.sync.shopszeId !== null ? 'partial' : 'error';
+      rec.sync.failedStep = issues[0].section;
+      rec.sync.error = {
+        kind: 'validation',
+        status: null,
+        message: `Fix before sending: ${issues.map((i) => `${i.field} ${issueText(i)}`).join('; ')}.`,
+        fieldErrors: issuesToFieldErrors(issues),
+      };
+      await save();
+      return rec;
+    }
+    step = 'images';
     const p = effectiveProduct(rec);
     const isNew = rec.sync.shopszeId === null;
     const isAlt = productKind(rec) === 'alternative';
@@ -361,12 +504,34 @@ export async function syncImport(deps: SyncDeps, sku: string, settings: ImportSe
     if (isNew) {
       if (effectiveCategoryIds(rec, settings).length === 0) throw new Error('Choose at least one Shopsze category before sending.');
       lastDetails = detailsForCreate(rec, settings);
-      const id = await createPhysical(deps.client, lastDetails);
+      let id: number;
+      try {
+        id = await createPhysical(deps.client, lastDetails);
+      } catch (e) {
+        // 422 "sku taken" (another browser / race / lookup miss) → link to the owner and update it instead, once.
+        if (attempt > 0 || !isFieldTaken(e, 'sku') || !(await linkBySku(deps, rec))) throw e;
+        await save();
+        return await syncImport(deps, sku, settings, attempt + 1);
+      }
       rec.sync.shopszeId = id;
       rec.sync.done.details = true;
       await save();
     } else if (!rec.sync.done.details || !rec.sync.done.inventory || (isAlt && !rec.sync.done.variants)) {
-      const loaded = await loadProduct(deps.client, rec.sync.shopszeId!, deps.lang);
+      let loaded: Awaited<ReturnType<typeof loadProduct>>;
+      try {
+        loaded = await loadProduct(deps.client, rec.sync.shopszeId!, deps.lang);
+      } catch (e) {
+        // Linked product was deleted on Shopsze (or another store): forget the link and resolve by SKU again, once.
+        if (attempt > 0 || !(e instanceof ApiError && e.toInfo().status === 404)) throw e;
+        rec.sync.shopszeId = null;
+        rec.sync.done = NOT_DONE();
+        rec.sync.variantIds = {};
+        await save();
+        return await syncImport(deps, sku, settings, attempt + 1);
+      }
+      if (!loaded.editable) {
+        throw new Error(`Shopsze product #${rec.sync.shopszeId} with this SKU is a ${loaded.productType} product, not physical. It was not changed.`);
+      }
       foreignVariants = !isAlt && loaded.hasVariants;
       baseInventory = loaded.inventory;
       existing = existingVariants({ variants: loaded.rawVariants });
@@ -383,7 +548,9 @@ export async function syncImport(deps: SyncDeps, sku: string, settings: ImportSe
     if (!rec.sync.done.price && !foreignVariants) {
       step = 'price';
       if (p.price === null) throw new Error('No price found for this product on Riya.');
-      await updatePrice(deps.client, rec.sync.shopszeId!, { price: p.price, compare_at_price: p.compareAtPrice });
+      // Server rule: compare_at_price must be > price (simple) / >= price; Riya often repeats the price → send null.
+      const cmp = p.compareAtPrice !== null && p.compareAtPrice > p.price ? p.compareAtPrice : null;
+      await updatePrice(deps.client, rec.sync.shopszeId!, { price: p.price, compare_at_price: cmp });
       rec.sync.done.price = true;
       await save();
     }
@@ -403,14 +570,26 @@ export async function syncImport(deps: SyncDeps, sku: string, settings: ImportSe
       step = 'variants';
       const setup = await variantSetup(deps, settings, rows.some((r) => r.color));
       const prices = variantPrices(p);
-      const ids = { ...(rec.sync.variantIds ?? {}) };
-      for (const v of existing) if (v.sku && !ids[v.sku]) ids[v.sku] = v.id;
+      // Server data wins: a stored id is kept only if that variant still exists (deleted/recreated → no 404 loop).
+      const live = new Set(existing.map((v) => v.id));
+      const ids: Record<string, number> = {};
+      for (const [k, id] of Object.entries(rec.sync.variantIds ?? {})) if (live.has(id)) ids[normSku(k)] = id;
+      for (const v of existing) if (v.sku) ids[normSku(v.sku)] = v.id;
       // Reuse an auto-created default variant (no attributes) for the first size instead of leaving it orphaned.
       const spareDefault = existing.find((v) => v.isDefault && !v.hasAttributes && !Object.values(ids).includes(v.id));
-      const body = rows.map((r, i) =>
-        buildVariantPayload(
+      // Old-scheme SKU match, used once per variant (colliding legacy SKUs cannot map two rows to one variant).
+      const claimed = new Set<number>(rows.map((r) => ids[normSku(r.sku)]).filter((x): x is number => !!x));
+      const takeLegacy = (r: VariantRow): number | undefined => {
+        const id = ids[normSku(r.legacySku)];
+        if (!id || claimed.has(id)) return undefined;
+        claimed.add(id);
+        return id;
+      };
+      const built = rows.map((r, i) => ({
+        row: r,
+        id: ids[normSku(r.sku)] ?? takeLegacy(r) ?? (i === 0 ? spareDefault?.id : undefined),
+        body: buildVariantPayload(
           {
-            id: ids[r.sku] ?? (i === 0 ? spareDefault?.id : undefined),
             name: r.name,
             sku: r.sku,
             price: prices.price,
@@ -427,12 +606,25 @@ export async function syncImport(deps: SyncDeps, sku: string, settings: ImportSe
           },
           setup.options,
         ),
-      );
-      const saved = await saveVariants(deps.client, rec.sync.shopszeId!, body);
-      saved.forEach((s, i) => {
-        const key = s.sku && rows.some((r) => r.sku === s.sku) ? s.sku : rows[i]?.sku;
-        if (key) ids[key] = s.id;
-      });
+      }));
+      // Like the dashboard: existing variants → PUT one by one; new ones → one bulk POST without ids.
+      for (const b of built) {
+        if (!b.id) continue;
+        await updateVariant(deps.client, b.id, b.body);
+        ids[normSku(b.row.sku)] = b.id;
+      }
+      const fresh = built.filter((b) => !b.id);
+      if (fresh.length) {
+        const saved = await saveVariants(deps.client, rec.sync.shopszeId!, fresh.map((b) => b.body));
+        saved.forEach((s, i) => {
+          const key = s.sku && fresh.some((b) => normSku(b.row.sku) === normSku(s.sku)) ? s.sku : fresh[i]?.row.sku;
+          if (key) ids[normSku(key)] = s.id;
+        });
+      }
+      // New option labels were created server-side: drop cached options so the next product reuses them.
+      if (built.some((b) => (b.body.attributes as any[]).some((x) => x.option_id === null))) {
+        for (const id of setup.options.keys()) deps.cache?.delete(`options:${id}`);
+      }
       rec.sync.variantIds = ids;
       rec.sync.done.variants = true;
       await save();

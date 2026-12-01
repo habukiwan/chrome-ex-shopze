@@ -45,8 +45,10 @@ export function createBackground(deps: BackgroundDeps) {
     fetch: deps.fetch,
     getToken: async () => (await store.getSession())?.token ?? null,
     getLang: () => store.getLang(),
-    onUnauthorized: async () => {
-      if (await store.getSession()) await store.clearSession(true);
+    onUnauthorized: async (usedToken) => {
+      const s = await store.getSession();
+      // Only clear the session the failing request used (a re-login in the meantime must survive).
+      if (s && (!usedToken || s.token === usedToken)) await store.clearSession(true);
     },
   });
   const inFlight = new Set<string>();
@@ -189,7 +191,8 @@ export function createBackground(deps: BackgroundDeps) {
     'imports/edit': ({ sku, edits, assign }) =>
       store.updateImports((all) => {
         const rec = all[sku];
-        if (!rec || inFlight.has(sku)) return;
+        if (!rec) return;
+        if (inFlight.has(sku)) throw new Error('This product is being sent to Shopsze. Try again when it finishes.');
         if (edits === null) delete rec.edits;
         else rec.edits = edits;
         if (assign === null) delete rec.assign;
@@ -215,13 +218,23 @@ export function createBackground(deps: BackgroundDeps) {
         if (inFlight.has(sku)) continue;
         inFlight.add(sku);
         try {
+          // The sync owns only the `sync` field: product data re-grabbed from Riya meanwhile is kept, and marked dirty.
+          const startProduct = JSON.stringify((await store.getImport(sku))?.product);
           const rec = await syncImport(
             {
               client,
               lang,
               fetchImage,
               getRecord: (s) => store.getImport(s),
-              saveRecord: (r) => store.saveImport(r).then(() => undefined),
+              saveRecord: (r) =>
+                store
+                  .updateImports((all) => {
+                    const cur = all[sku];
+                    if (!cur) return;
+                    const changed = JSON.stringify(cur.product) !== startProduct;
+                    cur.sync = { ...r.sync, dirty: r.sync.dirty || (changed && r.sync.shopszeId !== null) };
+                  })
+                  .then(() => undefined),
               now: deps.now,
               cache: batchCache(),
             },
@@ -238,6 +251,20 @@ export function createBackground(deps: BackgroundDeps) {
     },
   };
 
+  /** A worker killed mid-send leaves records on "syncing"; on startup nothing can be in flight, so release them. */
+  async function recoverInterrupted(): Promise<number> {
+    let n = 0;
+    await store.updateImports((all) => {
+      for (const r of Object.values(all)) {
+        if (r.sync.status !== 'syncing' || inFlight.has(r.product.sku)) continue;
+        r.sync.status = r.sync.shopszeId !== null ? 'partial' : 'error';
+        r.sync.error = { kind: 'network', status: null, message: 'Send was interrupted. Please send again.', fieldErrors: {} };
+        n++;
+      }
+    });
+    return n;
+  }
+
   async function handle(msg: unknown): Promise<Reply<unknown>> {
     const m = msg as { type?: string; req?: unknown };
     const h = m && typeof m.type === 'string' ? (handlers as Record<string, (r: any) => Promise<unknown>>)[m.type] : undefined;
@@ -249,5 +276,5 @@ export function createBackground(deps: BackgroundDeps) {
     }
   }
 
-  return { handle, client };
+  return { handle, client, recoverInterrupted };
 }

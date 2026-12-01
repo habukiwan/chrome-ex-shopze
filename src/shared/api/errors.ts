@@ -38,12 +38,16 @@ export function toErrorInfo(err: unknown): ApiErrorInfo {
   return { kind: 'http', status: null, message, fieldErrors: {} };
 }
 
-function normalizeErrorBag(bag: unknown): Record<string, string[]> {
-  const out: Record<string, string[]> = {};
+/** Flattens `{name: {en: [..]}}` and `{errors: {...}}` wrappers into dotted keys (`name.en`), like the dashboard's flattenErrors. */
+function normalizeErrorBag(bag: unknown, prefix = '', out: Record<string, string[]> = {}): Record<string, string[]> {
   if (!bag || typeof bag !== 'object' || Array.isArray(bag)) return out;
   for (const [field, val] of Object.entries(bag as Record<string, unknown>)) {
-    if (Array.isArray(val)) out[field] = val.map(String);
-    else if (typeof val === 'string') out[field] = [val];
+    const key = field === 'errors' && !prefix ? '' : prefix ? `${prefix}.${field}` : field;
+    if (Array.isArray(val)) {
+      const k = key || '_';
+      out[k] = [...(out[k] ?? []), ...val.map((v) => (typeof v === 'string' ? v : JSON.stringify(v)))];
+    } else if (typeof val === 'string') out[key || '_'] = [...(out[key || '_'] ?? []), val];
+    else if (val && typeof val === 'object') normalizeErrorBag(val, key, out);
   }
   return out;
 }

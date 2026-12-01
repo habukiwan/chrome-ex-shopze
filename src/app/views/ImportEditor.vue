@@ -1,9 +1,23 @@
 <script setup lang="ts">
-import { reactive, ref, onMounted } from 'vue';
+import { reactive, ref, computed, onMounted } from 'vue';
 import { send } from '../../shared/messages';
-import { effectiveProduct, productKind, textsFor, variantPrices, variantRows, type Dimensions, type ImportAssign, type ImportEdits, type ImportRecord } from '../../shared/riya/sync';
+import {
+  effectiveProduct,
+  preflightImport,
+  productKind,
+  textsFor,
+  variantPrices,
+  variantRows,
+  type Dimensions,
+  type ImportAssign,
+  type ImportEdits,
+  type ImportRecord,
+  type ImportSettings,
+} from '../../shared/riya/sync';
+import { issuesFor, validatePrice, type Issue } from '../../shared/validation';
 import { hasRequiredDimensions } from '../../shared/api/products';
-import { t, loc } from '../../ui/i18n';
+import { t, loc, fieldLabel, formatIssue } from '../../ui/i18n';
+import FieldErrors from '../../ui/FieldErrors.vue';
 import { describeError, infoOf } from '../../ui/errors';
 import { useLookups } from '../../ui/useLookups';
 import type { ApiErrorInfo } from '../../shared/api/errors';
@@ -41,11 +55,15 @@ const error = ref<ApiErrorInfo | null>(null);
 const dialog = ref<HTMLDialogElement | null>(null);
 
 const defaultCategoryIds = ref<number[]>([]);
+const settings = ref<ImportSettings>({ categoryIds: [], status: 'draft' });
+const settingsLoaded = ref(false);
 
 onMounted(async () => {
   (['categories', 'collections', 'brands'] as const).forEach((k) => load(k));
   dialog.value?.showModal();
-  defaultCategoryIds.value = (await send('imports/settings/get', {})).categoryIds;
+  settings.value = await send('imports/settings/get', {});
+  settingsLoaded.value = true;
+  defaultCategoryIds.value = settings.value.categoryIds;
   if (form.useDefaultCategories) form.categoryIds = [...defaultCategoryIds.value];
 });
 
@@ -97,6 +115,10 @@ function buildAssign(): ImportAssign | null {
 }
 
 async function save() {
+  if (hardIssues.value.length) {
+    focusFirstInvalid();
+    return;
+  }
   saving.value = true;
   error.value = null;
   try {
@@ -123,6 +145,44 @@ function resetToRiya() {
   });
 }
 
+// ---------- validation (same rules as the send preflight) ----------
+/** Fields this dialog can fix; issues on other fields (images, SKU, variants) are shown as warnings. */
+const EDITABLE = ['name', 'short_description', 'description', 'price', 'compare_at_price', 'total_stock', 'weight', 'length', 'width', 'height', 'category_ids'];
+const isEditable = (field: string) => EDITABLE.some((k) => field === k || field.startsWith(k + '.'));
+const issues = computed<Issue[]>(() => {
+  if (!settingsLoaded.value) return [];
+  const draft: ImportRecord = { ...props.record, edits: buildEdits() ?? undefined, assign: buildAssign() ?? undefined };
+  const out = preflightImport(draft, settings.value);
+  // Riya often repeats the price as compare-at (dropped when sending); only a value typed here is checked.
+  const p = props.record.product;
+  if (form.compareAtPrice !== p.compareAtPrice && form.compareAtPrice !== null && form.price !== null) {
+    out.push(...validatePrice({ price: form.price, compare_at_price: form.compareAtPrice }, { simple: productKind(draft) === 'simple' }).filter((i) => i.field === 'compare_at_price'));
+  }
+  return out;
+});
+const hardIssues = computed(() => issues.value.filter((i) => isEditable(i.field)));
+const softIssues = computed(() => issues.value.filter((i) => !isEditable(i.field)));
+const fe = (field: string) => issuesFor(hardIssues.value, field).map(formatIssue);
+const fid = (field: string) => `ie-${field.replace(/\./g, '-')}`;
+const eid = (field: string) => `${fid(field)}-err`;
+function aria(field: string, required = false) {
+  const bad = fe(field).length > 0;
+  return {
+    id: fid(field),
+    class: { invalid: bad },
+    'aria-invalid': bad ? ('true' as const) : undefined,
+    'aria-describedby': bad ? eid(field) : undefined,
+    'aria-required': required ? ('true' as const) : undefined,
+  };
+}
+function focusFirstInvalid() {
+  const first = hardIssues.value[0];
+  if (!first) return;
+  const el = document.getElementById(fid(first.field)) ?? document.getElementById(fid(first.field.split('.')[0]));
+  const target = el && ((el.matches('input, select, textarea') ? el : el.querySelector('input, select, textarea')) as HTMLElement | null);
+  (target ?? el)?.focus();
+}
+
 function close() {
   dialog.value?.close();
   emit('close');
@@ -138,18 +198,39 @@ function close() {
       </div>
 
       <div class="grid2">
-        <label class="field"><span>{{ t('nameEn') }}</span><input v-model="form.name.en" type="text" dir="ltr" /></label>
-        <label class="field"><span>{{ t('nameAr') }}</span><input v-model="form.name.ar" type="text" dir="rtl" /></label>
+        <label class="field"><span>{{ t('nameEn') }}<span class="req" aria-hidden="true">*</span></span>
+          <input v-model="form.name.en" type="text" dir="ltr" v-bind="aria('name.en', true)" />
+          <FieldErrors :id="eid('name.en')" :msgs="fe('name.en')" />
+        </label>
+        <label class="field"><span>{{ t('nameAr') }}<span class="req" aria-hidden="true">*</span></span>
+          <input v-model="form.name.ar" type="text" dir="rtl" v-bind="aria('name.ar', true)" />
+          <FieldErrors :id="eid('name.ar')" :msgs="fe('name.ar')" />
+        </label>
         <label class="field"><span>{{ t('shortEn') }}</span><textarea v-model="form.short_description.en" dir="ltr" rows="3"></textarea></label>
         <label class="field"><span>{{ t('shortAr') }}</span><textarea v-model="form.short_description.ar" dir="rtl" rows="3"></textarea></label>
-        <label class="field"><span>{{ t('descEn') }}</span><textarea v-model="form.description.en" dir="ltr" rows="5"></textarea></label>
-        <label class="field"><span>{{ t('descAr') }}</span><textarea v-model="form.description.ar" dir="rtl" rows="5"></textarea></label>
+        <label class="field"><span>{{ t('descEn') }}</span>
+          <textarea v-model="form.description.en" dir="ltr" rows="5" v-bind="aria('description.en')"></textarea>
+          <FieldErrors :id="eid('description.en')" :msgs="fe('description.en')" />
+        </label>
+        <label class="field"><span>{{ t('descAr') }}</span>
+          <textarea v-model="form.description.ar" dir="rtl" rows="5" v-bind="aria('description.ar')"></textarea>
+          <FieldErrors :id="eid('description.ar')" :msgs="fe('description.ar')" />
+        </label>
       </div>
 
       <div class="grid4">
-        <label class="field"><span>{{ t('price') }}</span><input :value="form.price ?? ''" type="number" min="0" step="0.01" @input="form.price = num(($event.target as HTMLInputElement).value)" /></label>
-        <label class="field"><span>{{ t('compareAt') }}</span><input :value="form.compareAtPrice ?? ''" type="number" min="0" step="0.01" @input="form.compareAtPrice = num(($event.target as HTMLInputElement).value)" /></label>
-        <label class="field"><span>{{ t('totalStock') }}</span><input :value="form.totalStock ?? ''" type="number" min="0" step="1" @input="form.totalStock = num(($event.target as HTMLInputElement).value)" /></label>
+        <label class="field"><span>{{ t('priceLabel') }}<span class="req" aria-hidden="true">*</span></span>
+          <input :value="form.price ?? ''" type="number" inputmode="decimal" min="0" step="0.01" v-bind="aria('price', true)" @input="form.price = num(($event.target as HTMLInputElement).value)" />
+          <FieldErrors :id="eid('price')" :msgs="fe('price')" />
+        </label>
+        <label class="field"><span>{{ t('compareAt') }}</span>
+          <input :value="form.compareAtPrice ?? ''" type="number" inputmode="decimal" min="0" step="0.01" v-bind="aria('compare_at_price')" @input="form.compareAtPrice = num(($event.target as HTMLInputElement).value)" />
+          <FieldErrors :id="eid('compare_at_price')" :msgs="fe('compare_at_price')" />
+        </label>
+        <label class="field"><span>{{ t('totalStock') }}</span>
+          <input :value="form.totalStock ?? ''" type="number" inputmode="numeric" min="0" step="1" v-bind="aria('total_stock')" @input="form.totalStock = num(($event.target as HTMLInputElement).value)" />
+          <FieldErrors :id="eid('total_stock')" :msgs="fe('total_stock')" />
+        </label>
         <label class="field"><span>{{ t('status') }}</span>
           <select v-model="form.status">
             <option value="default">{{ t('useDefault') }}</option>
@@ -161,8 +242,8 @@ function close() {
 
       <div>
         <div class="row spread">
-          <span class="small" style="font-weight: 600">{{ t('productType') }}</span>
-          <select v-model="form.kind" style="width: auto">
+          <label class="small" style="font-weight: 600" for="ie-kind">{{ t('productType') }}</label>
+          <select id="ie-kind" v-model="form.kind" style="width: auto">
             <option value="auto">{{ t('autoDetect') }} ({{ autoKind === 'alternative' ? t('kindAlternative', { n: rows.length }) : t('kindSimple') }})</option>
             <option value="simple">{{ t('kindSimple') }}</option>
             <option value="alternative" :disabled="!rows.length">{{ t('kindAlternative', { n: rows.length }) }}</option>
@@ -187,20 +268,21 @@ function close() {
         </table>
       </div>
 
-      <div>
-        <div class="small" style="font-weight: 600">{{ t('dimensions') }}</div>
+      <fieldset class="group">
+        <legend>{{ t('dimensions') }}</legend>
         <div class="grid4">
           <label v-for="k in DIM_KEYS" :key="k" class="field">
             <span>{{ t(k) }}</span>
-            <input :value="form.dims[k] ?? ''" type="number" min="0" step="0.01" @input="form.dims[k] = num(($event.target as HTMLInputElement).value)" />
+            <input :value="form.dims[k] ?? ''" type="number" inputmode="decimal" min="0" step="0.01" v-bind="aria(k)" @input="form.dims[k] = num(($event.target as HTMLInputElement).value)" />
+            <FieldErrors :id="eid(k)" :msgs="fe(k)" />
           </label>
         </div>
-        <p v-if="form.status === 'published' && !hasRequiredDimensions(form.dims)" class="small" style="color: var(--warn); margin: 4px 0 0">{{ t('needDimensions') }}</p>
-      </div>
+        <p v-if="form.status === 'published' && !hasRequiredDimensions(form.dims)" class="small" role="status" style="color: var(--warn); margin: 4px 0 0">{{ t('needDimensions') }}</p>
+      </fieldset>
 
-      <div>
+      <div :id="fid('category_ids')" role="group" aria-labelledby="ie-cat-label" :aria-describedby="fe('category_ids').length ? eid('category_ids') : 'ie-cat-note'">
         <div class="row spread">
-          <span class="small" style="font-weight: 600">{{ t('categories') }}</span>
+          <span id="ie-cat-label" class="small" style="font-weight: 600">{{ t('categories') }}<span v-if="record.sync.shopszeId === null" class="req" aria-hidden="true">*</span></span>
           <label class="row small">
             <input type="checkbox" :checked="form.useDefaultCategories" @change="useDefaultCategories(($event.target as HTMLInputElement).checked)" />
             {{ t('useDefault') }}
@@ -208,6 +290,8 @@ function close() {
         </div>
         <p v-if="lookups.categories.loading" class="muted small">{{ t('loading') }}</p>
         <IdChecks :model-value="form.categoryIds" :items="lookups.categories.items" @update:model-value="setCategories" />
+        <p id="ie-cat-note" class="note">{{ t('categoriesAppendNote') }}</p>
+        <FieldErrors :id="eid('category_ids')" :msgs="fe('category_ids')" />
       </div>
       <div>
         <div class="row spread">
@@ -231,12 +315,26 @@ function close() {
         <span v-if="record.product.brand" class="muted small">{{ t('riyaBrand') }}: {{ loc(record.product.brand) }}</span>
       </label>
 
-      <div v-if="error" class="alert err">{{ describeError(error) }}</div>
+      <div v-if="softIssues.length" class="alert warn">
+        {{ t('blocksSending') }}
+        <ul class="issues">
+          <li v-for="i in softIssues" :key="i.field + i.code">{{ fieldLabel(i.field) }}: {{ formatIssue(i) }}</li>
+        </ul>
+      </div>
+      <div v-if="hardIssues.length" class="alert err" role="alert">
+        {{ t('fixBeforeSave') }}
+        <ul class="issues">
+          <li v-for="i in hardIssues" :key="i.field + i.code">{{ fieldLabel(i.field) }}: {{ formatIssue(i) }}</li>
+        </ul>
+      </div>
+      <div v-if="error" class="alert err" role="alert">{{ describeError(error) }}</div>
       <div class="row spread">
         <button type="button" class="link" @click="resetToRiya">{{ t('resetToRiya') }}</button>
         <div class="row">
           <button type="button" @click="close">{{ t('cancel') }}</button>
-          <button type="submit" class="primary" :disabled="saving">{{ saving ? t('saving') : t('saveChanges') }}</button>
+          <button type="submit" class="primary" :disabled="saving" :aria-busy="saving ? 'true' : undefined">
+            <span v-if="saving" class="spinner" aria-hidden="true"></span>{{ saving ? t('saving') : t('saveChanges') }}
+          </button>
         </div>
       </div>
     </form>

@@ -2,6 +2,7 @@
 import { ref, reactive, onMounted } from 'vue';
 import { send } from '../../shared/messages';
 import type { ProductListQuery } from '../../shared/api/products';
+import { productIdOf } from '../../shared/api/products';
 import type { ListMeta } from '../../shared/api/client';
 import type { ApiErrorInfo } from '../../shared/api/errors';
 import { t, loc } from '../../ui/i18n';
@@ -136,7 +137,7 @@ onMounted(() => {
               <td>{{ p.total_stock ?? '—' }}</td>
               <td>{{ p.product_type ?? '' }}</td>
               <td><span class="badge" :class="{ ok: p.status === 'published' }">{{ p.status }}</span></td>
-              <td><button @click="emit('edit', Number(p.id))">{{ t('edit') }}</button></td>
+              <td><button :disabled="productIdOf(p) === null" @click="emit('edit', productIdOf(p)!)">{{ t('edit') }}</button></td>
             </tr>
           </tbody>
         </table>

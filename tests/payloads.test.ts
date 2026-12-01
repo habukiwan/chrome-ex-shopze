@@ -68,8 +68,8 @@ describe('update payload', () => {
 });
 
 describe('price + inventory payloads', () => {
-  it('price omits empty compare_at_price', () => {
-    expect(buildPricePayload({ price: 10, compare_at_price: null })).toEqual({ price: 10 });
+  it('price always sends compare_at_price (null clears it, like the dashboard)', () => {
+    expect(buildPricePayload({ price: 10, compare_at_price: null })).toEqual({ price: 10, compare_at_price: null });
     expect(buildPricePayload({ price: 10, compare_at_price: 12 })).toEqual({ price: 10, compare_at_price: 12 });
   });
 

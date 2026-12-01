@@ -110,10 +110,12 @@ export function numOrNull(v: unknown): number | null {
 
 function normalizeMedia(media: MediaItem[]): MediaItem[] {
   const list = media.filter((m) => m.file_path);
-  const hasDefault = list.some((m) => m.is_default);
+  // Exactly one default: the first flagged item, else the first item (dashboard: index 0).
+  const flagged = list.findIndex((m) => m.is_default);
+  const def = flagged < 0 ? 0 : flagged;
   return list.map((m, i) => ({
     file_path: m.file_path,
-    is_default: hasDefault ? !!m.is_default : i === 0,
+    is_default: i === def,
     sort_order: i,
   }));
 }
@@ -130,7 +132,8 @@ export function buildCreatePayload(f: ProductDetailsForm): Record<string, unknow
     brand_id: f.brand_id ?? null,
     harmonized_system_code_id: f.harmonized_system_code_id ?? null,
     shipping_service_types: f.shipping_service_types && f.shipping_service_types.length ? [...f.shipping_service_types] : null,
-    is_charity: f.is_charity,
+    // Physical products are never charity (dashboard hard-codes false).
+    is_charity: false,
     status: f.status,
   };
   if (f.sku) body.sku = f.sku;
@@ -145,6 +148,8 @@ export function buildCreatePayload(f: ProductDetailsForm): Record<string, unknow
 export function buildUpdatePayload(f: ProductDetailsForm): Record<string, unknown> {
   const body = buildCreatePayload(f);
   body.product_type = 'physical';
+  // Create is always non-charity (dashboard); an update keeps the product's current value.
+  body.is_charity = !!f.is_charity;
   // The dashboard's update body has no sku / inner_product_type (set at create time, inventory owns sku).
   delete body.inner_product_type;
   delete body.sku;
@@ -155,17 +160,15 @@ export function buildUpdatePayload(f: ProductDetailsForm): Record<string, unknow
 }
 
 export function buildPricePayload(p: PriceForm): Record<string, unknown> {
-  const body: Record<string, unknown> = { price: numOrNull(p.price) };
-  const cmp = numOrNull(p.compare_at_price);
-  if (cmp !== null) body.compare_at_price = cmp;
-  return body;
+  // Dashboard always sends compare_at_price (null clears an old discount).
+  return { price: numOrNull(p.price), compare_at_price: numOrNull(p.compare_at_price) };
 }
 
 export function buildInventoryPayload(inv: InventoryForm, opts: { hasVariants: boolean }): Record<string, unknown> {
   const body: Record<string, unknown> = {
-    sku: inv.sku,
-    barcode: inv.barcode,
-    manufacturer_code: inv.manufacturer_code,
+    sku: String(inv.sku ?? '').trim(),
+    barcode: String(inv.barcode ?? '').trim(),
+    manufacturer_code: String(inv.manufacturer_code ?? '').trim(),
     weight: numOrNull(inv.weight),
     length: numOrNull(inv.length),
     width: numOrNull(inv.width),
@@ -407,11 +410,122 @@ export interface ProductListQuery {
 
 export async function listProducts(client: ApiClient, q: ProductListQuery) {
   const env = await client.get('/api/merchant/products', { query: q as Record<string, any> });
-  return listOf(env);
+  const out = listOf(env);
+  for (const it of out.items) rememberProduct(it);
+  return out;
+}
+
+// ---------- hashed product ids ----------
+// The backend exposes `id` as an encrypted hashed id and `product_id` as the number. Some product requests only
+// understand the hashed one: UpdateProductInventoryRequest decodes the route id with decodeHashedId() and,
+// given a number, ignores nothing in its unique(sku) rule — so the product's own SKU is reported as
+// "already used". Like the dashboard, every /products/{id}/... call therefore uses the hashed id.
+
+const hashedIds = new Map<number, string>();
+
+function hashedOf(item: any): string | null {
+  const v = item?.id;
+  return typeof v === 'string' && v.trim() && !/^\d+$/.test(v.trim()) ? v.trim() : null;
+}
+
+/** Remembers numeric id → hashed id for a ProductResource seen in any response. */
+export function rememberProduct(item: any): void {
+  const id = productIdOf(item);
+  if (id === null) return;
+  const hash = hashedOf(item);
+  // A response without a hashed id means this server takes the number: remember that too (no extra GETs).
+  if (hash) hashedIds.set(id, hash);
+  else if (!hashedIds.has(id)) hashedIds.set(id, String(id));
+}
+
+/** URL segment for a product: its hashed id (fetched once if not known yet), else the number. */
+export async function productRef(client: ApiClient, id: number): Promise<string> {
+  let hash = hashedIds.get(id);
+  if (!hash) {
+    rememberProduct(productFromEnvelope(await client.get(`/api/merchant/products/${id}`, { lang: 'en' })));
+    hash = hashedIds.get(id);
+  }
+  return encodeURIComponent(hash ?? String(id));
+}
+
+/** Test hook. */
+export function forgetHashedIds(): void {
+  hashedIds.clear();
+}
+
+/**
+ * Numeric product id from a ProductResource. The backend sends `id` as an encrypted hashed id (string)
+ * and the numeric one as `product_id`; routes accept both. Returns null when neither is a positive integer.
+ */
+export function productIdOf(item: any): number | null {
+  for (const v of [item?.product_id, item?.id, item?.product?.product_id, item?.product?.id]) {
+    const n = typeof v === 'number' ? v : typeof v === 'string' && /^\d+$/.test(v.trim()) ? Number(v) : NaN;
+    if (Number.isInteger(n) && n > 0) return n;
+  }
+  return null;
+}
+
+/** Case-insensitive, trimmed SKU (MySQL's unique index compares case-insensitively). */
+export function normSku(s: unknown): string {
+  return String(s ?? '').trim().toUpperCase();
+}
+
+export interface SkuMatch {
+  id: number;
+  /** product = the product's own SKU; variant = one of its variants carries the SKU. */
+  via: 'product' | 'variant';
+  deleted: boolean;
+  productType: string;
+  ownSku: string;
+}
+
+/**
+ * Exact SKU lookup on Shopsze (SKU is unique per store).
+ * 1. GET /api/merchant/products?search= — backend LIKE on slug/sku/name, includes soft-deleted, max 100/page → page through.
+ * 2. GET /api/merchant/variants?search= — the product search never looks at variant SKUs.
+ */
+export async function findProductBySku(client: ApiClient, sku: string, maxPages = 10): Promise<SkuMatch | null> {
+  const want = normSku(sku);
+  if (!want) return null;
+  let variantHit: SkuMatch | null = null;
+  for (let page = 1; page <= maxPages; page++) {
+    const { items, meta } = await listProducts(client, { search: sku.trim(), per_page: 100, page });
+    for (const it of items as any[]) {
+      const id = productIdOf(it);
+      if (id === null) continue;
+      const m = { id, deleted: it?.deleted_at != null, productType: String(it?.product_type ?? 'physical'), ownSku: String(it?.sku ?? '') };
+      if (normSku(it?.sku) === want) return { ...m, via: 'product' };
+      const vs: any[] = Array.isArray(it?.variants) ? it.variants : [];
+      if (!variantHit && vs.some((v) => normSku(v?.sku) === want)) variantHit = { ...m, via: 'variant' };
+    }
+    if (items.length === 0 || !(page < Number(meta?.lastPage ?? 1))) break;
+  }
+  if (variantHit) return variantHit;
+  let v: any;
+  for (let page = 1; page <= maxPages && !v; page++) {
+    const { items, meta } = listOf(await client.get('/api/merchant/variants', { query: { search: sku.trim(), per_page: 100, page } }));
+    v = (items as any[]).find((x) => normSku(x?.sku) === want);
+    if (items.length === 0 || !(page < Number(meta?.lastPage ?? 1))) break;
+  }
+  const pid = Number(v?.product_id ?? v?.product?.id);
+  return v && Number.isInteger(pid) && pid > 0
+    ? { id: pid, via: 'variant', deleted: false, productType: String(v?.product?.product_type ?? 'physical'), ownSku: String(v?.product?.sku ?? '') }
+    : null;
+}
+
+/** Union of two id lists, keeping order, without duplicates. */
+export function mergeIds(current: number[] | undefined, added: number[] | undefined): number[] {
+  const out: number[] = [];
+  for (const id of [...(current ?? []), ...(added ?? [])]) {
+    const n = Number(id);
+    if (Number.isInteger(n) && n > 0 && !out.includes(n)) out.push(n);
+  }
+  return out;
 }
 
 export async function loadProduct(client: ApiClient, id: number, lang: Lang): Promise<LoadedProduct> {
   const first = productFromEnvelope(await client.get(`/api/merchant/products/${id}`, { lang }));
+  rememberProduct(first);
   let i18n: Record<(typeof TRANSLATABLE)[number], I18n>;
   if (needsSecondLanguage(first)) {
     const other: Lang = lang === 'en' ? 'ar' : 'en';
@@ -422,7 +536,7 @@ export async function loadProduct(client: ApiClient, id: number, lang: Lang): Pr
   }
   const type = productType(first);
   return {
-    id: Number(first.id ?? id),
+    id: productIdOf(first) ?? id,
     productType: type,
     editable: type === 'physical',
     hasVariants: hasVariants(first),
@@ -436,21 +550,22 @@ export async function loadProduct(client: ApiClient, id: number, lang: Lang): Pr
 export async function createPhysical(client: ApiClient, f: ProductDetailsForm): Promise<number> {
   const env = await client.post('/api/merchant/products/physical', buildCreatePayload(f));
   const d: any = dataOf(env);
-  const id = Number(d?.id ?? d?.product?.id);
-  if (!Number.isFinite(id)) throw new Error('Create succeeded but no product id was returned');
+  const id = productIdOf(d) ?? productIdOf(d?.product);
+  if (id === null) throw new Error('Create succeeded but no product id was returned');
+  rememberProduct(productIdOf(d) !== null ? d : d?.product);
   return id;
 }
 
 export async function updateDetails(client: ApiClient, id: number, f: ProductDetailsForm) {
-  return client.put(`/api/merchant/products/${id}`, buildUpdatePayload(f));
+  return client.put(`/api/merchant/products/${await productRef(client, id)}`, buildUpdatePayload(f));
 }
 
 export async function updatePrice(client: ApiClient, id: number, p: PriceForm) {
-  return client.put(`/api/merchant/products/${id}/price`, buildPricePayload(p));
+  return client.put(`/api/merchant/products/${await productRef(client, id)}/price`, buildPricePayload(p), { lang: 'en' });
 }
 
 export async function updateInventory(client: ApiClient, id: number, inv: InventoryForm, hasVariantsFlag: boolean) {
-  return client.put(`/api/merchant/products/${id}/inventory`, buildInventoryPayload(inv, { hasVariants: hasVariantsFlag }));
+  return client.put(`/api/merchant/products/${await productRef(client, id)}/inventory`, buildInventoryPayload(inv, { hasVariants: hasVariantsFlag }), { lang: 'en' });
 }
 
 export interface UploadResult {
@@ -463,6 +578,7 @@ export async function uploadImage(client: ApiClient, file: Blob, filename: strin
   form.append('file', file, filename);
   form.append('folder', 'product');
   form.append('context', 'product');
+  form.append('visibility', 'public');
   const env = await client.upload('/api/files/upload', form);
   const d: any = dataOf(env);
   if (!d?.path) throw new Error('Upload succeeded but no file path was returned');

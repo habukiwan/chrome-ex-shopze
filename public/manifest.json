@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Shopsze Product Importer",
+  "short_name": "Shopsze Importer",
+  "version": "1.0.0",
+  "description": "Grab products from Riya (by SKU) and create or update them on your Shopsze store.",
+  "default_locale": "en",
+  "permissions": ["storage"],
+  "host_permissions": ["https://app.dev-v2.shopsze.com/*"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Shopsze Importer"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://uat-new.riya.com.sa/*", "https://riya.com.sa/*", "https://www.riya.com.sa/*"],
+      "js": ["content-riya.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

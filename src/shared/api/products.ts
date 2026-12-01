@@ -1,0 +1,547 @@
+import type { ApiClient } from './client';
+import { dataOf, listOf } from './client';
+import type { Lang } from '../config';
+
+export type I18n = { en: string; ar: string };
+export type ProductStatus = 'draft' | 'published' | 'pending';
+export const SHIPPING_SERVICE_TYPES = [
+  'express',
+  'sameDay',
+  'fastDelivery',
+  'coldDelivery',
+  'heavyAndBulky',
+  'electronicAndHeavy',
+] as const;
+export type ShippingServiceType = (typeof SHIPPING_SERVICE_TYPES)[number];
+
+export interface MediaItem {
+  file_path: string;
+  is_default: boolean;
+  sort_order: number;
+  /** Preview only; never sent. */
+  url?: string | null;
+}
+
+/** Everything the product form edits. Fields the API did not return are `undefined` and are never sent. */
+export interface ProductDetailsForm {
+  name: I18n;
+  short_description: I18n;
+  description: I18n;
+  category_ids: number[];
+  collection_ids: number[];
+  media: MediaItem[];
+  brand_id: number | null | undefined;
+  harmonized_system_code_id: number | null | undefined;
+  shipping_service_types: ShippingServiceType[] | null | undefined;
+  is_charity: boolean;
+  status: ProductStatus;
+  sku?: string | null;
+  /** Create only: simple auto-creates 1 variant; alternative = customer picks one of the variants. */
+  inner_product_type?: 'simple' | 'alternative';
+}
+
+export interface PriceForm {
+  price: number | null;
+  compare_at_price: number | null;
+}
+
+export interface InventoryForm {
+  sku: string;
+  barcode: string;
+  manufacturer_code: string;
+  weight: number | null;
+  length: number | null;
+  width: number | null;
+  height: number | null;
+  total_stock: number | null;
+  track_inventory: boolean;
+  allow_out_of_stock_purchases: boolean;
+  is_featured: boolean;
+  is_new: boolean;
+  out_of_stock_reallocate: boolean | null;
+  show_low_stock: number | null;
+}
+
+export function emptyI18n(): I18n {
+  return { en: '', ar: '' };
+}
+
+export function emptyDetails(): ProductDetailsForm {
+  return {
+    name: emptyI18n(),
+    short_description: emptyI18n(),
+    description: emptyI18n(),
+    category_ids: [],
+    collection_ids: [],
+    media: [],
+    brand_id: null,
+    harmonized_system_code_id: null,
+    shipping_service_types: null,
+    is_charity: false,
+    status: 'draft',
+  };
+}
+
+export function emptyInventory(): InventoryForm {
+  return {
+    sku: '',
+    barcode: '',
+    manufacturer_code: '',
+    weight: null,
+    length: null,
+    width: null,
+    height: null,
+    total_stock: null,
+    track_inventory: true,
+    allow_out_of_stock_purchases: false,
+    is_featured: false,
+    is_new: false,
+    out_of_stock_reallocate: true,
+    show_low_stock: null,
+  };
+}
+
+/** Empty strings / NaN become null (never 0). */
+export function numOrNull(v: unknown): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  const n = typeof v === 'number' ? v : Number(String(v).trim());
+  return Number.isFinite(n) ? n : null;
+}
+
+function normalizeMedia(media: MediaItem[]): MediaItem[] {
+  const list = media.filter((m) => m.file_path);
+  const hasDefault = list.some((m) => m.is_default);
+  return list.map((m, i) => ({
+    file_path: m.file_path,
+    is_default: hasDefault ? !!m.is_default : i === 0,
+    sort_order: i,
+  }));
+}
+
+/** Body for POST /api/merchant/products/physical. */
+export function buildCreatePayload(f: ProductDetailsForm): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    name: { en: f.name.en, ar: f.name.ar },
+    short_description: { en: f.short_description.en, ar: f.short_description.ar },
+    description: { en: f.description.en, ar: f.description.ar },
+    category_ids: [...f.category_ids],
+    collection_ids: [...f.collection_ids],
+    media: normalizeMedia(f.media),
+    brand_id: f.brand_id ?? null,
+    harmonized_system_code_id: f.harmonized_system_code_id ?? null,
+    shipping_service_types: f.shipping_service_types && f.shipping_service_types.length ? [...f.shipping_service_types] : null,
+    is_charity: f.is_charity,
+    status: f.status,
+  };
+  if (f.sku) body.sku = f.sku;
+  if (f.inner_product_type) body.inner_product_type = f.inner_product_type;
+  return body;
+}
+
+/**
+ * Body for PUT /api/merchant/products/{id}. Same as create plus product_type.
+ * Fields the loaded product did not expose (undefined) are omitted so the server keeps them.
+ */
+export function buildUpdatePayload(f: ProductDetailsForm): Record<string, unknown> {
+  const body = buildCreatePayload(f);
+  body.product_type = 'physical';
+  // The dashboard's update body has no sku / inner_product_type (set at create time, inventory owns sku).
+  delete body.inner_product_type;
+  delete body.sku;
+  if (f.brand_id === undefined) delete body.brand_id;
+  if (f.harmonized_system_code_id === undefined) delete body.harmonized_system_code_id;
+  if (f.shipping_service_types === undefined) delete body.shipping_service_types;
+  return body;
+}
+
+export function buildPricePayload(p: PriceForm): Record<string, unknown> {
+  const body: Record<string, unknown> = { price: numOrNull(p.price) };
+  const cmp = numOrNull(p.compare_at_price);
+  if (cmp !== null) body.compare_at_price = cmp;
+  return body;
+}
+
+export function buildInventoryPayload(inv: InventoryForm, opts: { hasVariants: boolean }): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    sku: inv.sku,
+    barcode: inv.barcode,
+    manufacturer_code: inv.manufacturer_code,
+    weight: numOrNull(inv.weight),
+    length: numOrNull(inv.length),
+    width: numOrNull(inv.width),
+    height: numOrNull(inv.height),
+    total_stock: numOrNull(inv.total_stock),
+    track_inventory: inv.track_inventory,
+    allow_out_of_stock_purchases: inv.allow_out_of_stock_purchases,
+    is_featured: inv.is_featured,
+    is_new: inv.is_new,
+  };
+  // Saved on the default variant; with variants they are edited per variant (same as merchant dashboard).
+  if (!opts.hasVariants) {
+    body.out_of_stock_reallocate = inv.out_of_stock_reallocate !== false;
+    body.show_low_stock = numOrNull(inv.show_low_stock);
+  }
+  return body;
+}
+
+/** Weight, length, width and height must all be positive numbers (dashboard publish rule). */
+export function hasRequiredDimensions(inv: Pick<InventoryForm, 'weight' | 'length' | 'width' | 'height'>): boolean {
+  return [inv.weight, inv.length, inv.width, inv.height].every((v) => {
+    const n = numOrNull(v);
+    return n !== null && n > 0;
+  });
+}
+
+/**
+ * A physical product can be published once it has a price (or variants) and,
+ * for simple products, positive weight/length/width/height.
+ */
+export function publishBlockers(p: { price: number | null; hasVariants: boolean; inventory: Pick<InventoryForm, 'weight' | 'length' | 'width' | 'height'> }): ('price' | 'dimensions')[] {
+  const out: ('price' | 'dimensions')[] = [];
+  if (!p.hasVariants && (p.price === null || p.price <= 0)) out.push('price');
+  if (!p.hasVariants && !hasRequiredDimensions(p.inventory)) out.push('dimensions');
+  return out;
+}
+
+/**
+ * Converts a full storage URL to the relative path the API expects in media[].file_path
+ * (e.g. https://…/bucket-shopszev2dev/product/a.webp → product/a.webp).
+ */
+export function relativeFilePath(input: unknown): string {
+  const value = String(input ?? '').trim();
+  if (!value || value.startsWith('blob:')) return '';
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      const path = decodeURIComponent(new URL(value).pathname);
+      const m = path.match(/\/bucket-[^/]+\/(.+)$/);
+      return m ? m[1] : path.replace(/^\/+/, '');
+    } catch {
+      return '';
+    }
+  }
+  return value.replace(/^\/+/, '');
+}
+
+/** Soft-deleted (deleted_at set) or disabled (status === false) lookup items are not usable. */
+export function isActiveItem(item: any): boolean {
+  return !!item && item.status !== false && item.deleted_at == null;
+}
+
+// ---------- Loading an existing product ----------
+
+const TRANSLATABLE = ['name', 'short_description', 'description'] as const;
+
+function i18nFrom(v: unknown, fallbackLang: Lang): I18n | null {
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const o = v as Record<string, unknown>;
+    return { en: typeof o.en === 'string' ? o.en : '', ar: typeof o.ar === 'string' ? o.ar : '' };
+  }
+  if (typeof v === 'string') return fallbackLang === 'en' ? { en: v, ar: '' } : { en: '', ar: v };
+  if (v === null || v === undefined) return emptyI18n();
+  return null;
+}
+
+/** True when any translatable field came back as a plain string (needs a second load in the other language). */
+export function needsSecondLanguage(raw: any): boolean {
+  return TRANSLATABLE.some((k) => typeof raw?.[k] === 'string');
+}
+
+/** Merges an EN load and an AR load of the same product into bilingual fields. */
+export function mergeLanguages(enRaw: any, arRaw: any): Record<(typeof TRANSLATABLE)[number], I18n> {
+  const out = {} as Record<(typeof TRANSLATABLE)[number], I18n>;
+  for (const k of TRANSLATABLE) {
+    const a = enRaw?.[k];
+    const b = arRaw?.[k];
+    if (a && typeof a === 'object') out[k] = i18nFrom(a, 'en')!;
+    else if (b && typeof b === 'object') out[k] = i18nFrom(b, 'ar')!;
+    else out[k] = { en: typeof a === 'string' ? a : '', ar: typeof b === 'string' ? b : '' };
+  }
+  return out;
+}
+
+export function hasVariants(raw: any): boolean {
+  const combos = Array.isArray(raw?.variant_combinations) ? raw.variant_combinations.length : 0;
+  const withValues = Array.isArray(raw?.variants)
+    ? raw.variants.filter((v: any) => Array.isArray(v?.values) && v.values.length > 0).length
+    : 0;
+  return combos > 0 || withValues > 0;
+}
+
+export function productType(raw: any): string {
+  return String(raw?.product_type ?? raw?.type ?? 'physical');
+}
+
+function positiveId(v: unknown): number | null {
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+/** IDs from the relation objects (active ones only), falling back to the plain id array. */
+function relationIds(list: unknown, idsKey: unknown): number[] {
+  const fromRelations = Array.isArray(list)
+    ? list.filter(isActiveItem).map((x: any) => positiveId(x?.id)).filter((n): n is number => n !== null)
+    : [];
+  const fromIds = Array.isArray(idsKey) ? idsKey.map(positiveId).filter((n): n is number => n !== null) : [];
+  return [...new Set(fromRelations.length ? fromRelations : fromIds)];
+}
+
+/** brand / HS code: relation object is preferred; a deleted relation means "none". undefined = not returned. */
+function relationId(relation: unknown, id: unknown): number | null | undefined {
+  if (relation && typeof relation === 'object') {
+    if ((relation as any).deleted_at != null) return null;
+    return positiveId((relation as any).id ?? id);
+  }
+  if (id !== undefined) return positiveId(id);
+  if (relation === null) return null;
+  return undefined;
+}
+
+/** Converts a loaded product (already language-merged) into form state. Keeps every existing value. */
+export function detailsFromProduct(raw: any, i18n: Record<(typeof TRANSLATABLE)[number], I18n>): ProductDetailsForm {
+  const hsRelation =
+    raw.harmonized_system_code_data ??
+    raw.harmonized_system_code_relation ??
+    (raw.harmonized_system_code && typeof raw.harmonized_system_code === 'object' ? raw.harmonized_system_code : undefined);
+  const hsScalar = raw.harmonized_system_code_id ?? (typeof raw.harmonized_system_code !== 'object' ? raw.harmonized_system_code : undefined);
+  const media: MediaItem[] = (Array.isArray(raw.media) ? raw.media : [])
+    .map((m: any, i: number) => {
+      const rawPath = String(m?.file_path || m?.path || '').trim();
+      const rawUrl = String(m?.url || m?.full_url || '').trim();
+      return {
+        file_path: relativeFilePath(rawPath || rawUrl),
+        is_default: !!m?.is_default,
+        sort_order: Number(m?.sort_order ?? i),
+        url: rawUrl || (/^https?:\/\//.test(rawPath) ? rawPath : null),
+      };
+    })
+    .filter((m: MediaItem) => m.file_path)
+    .sort((a: MediaItem, b: MediaItem) => a.sort_order - b.sort_order);
+  const status: ProductStatus = ['draft', 'published', 'pending'].includes(raw.status) ? raw.status : 'draft';
+  return {
+    name: i18n.name,
+    short_description: i18n.short_description,
+    description: i18n.description,
+    category_ids: relationIds(raw.categories, raw.category_ids),
+    collection_ids: relationIds(raw.collections, raw.collection_ids),
+    media,
+    brand_id: relationId(raw.brand, raw.brand_id),
+    harmonized_system_code_id: hsRelation === undefined && hsScalar === undefined ? undefined : relationId(hsRelation ?? null, hsScalar),
+    shipping_service_types:
+      raw.shipping_service_types === undefined
+        ? undefined
+        : Array.isArray(raw.shipping_service_types)
+          ? raw.shipping_service_types.filter((s: any) => (SHIPPING_SERVICE_TYPES as readonly string[]).includes(s))
+          : null,
+    is_charity: !!raw.is_charity,
+    status,
+  };
+}
+
+export function priceFromProduct(raw: any): PriceForm {
+  return { price: numOrNull(raw?.price), compare_at_price: numOrNull(raw?.compare_at_price) };
+}
+
+export function inventoryFromProduct(raw: any): InventoryForm {
+  const s = (v: unknown) => (v === null || v === undefined ? '' : String(v));
+  return {
+    sku: s(raw?.sku),
+    barcode: s(raw?.barcode),
+    manufacturer_code: s(raw?.manufacturer_code),
+    weight: numOrNull(raw?.weight),
+    length: numOrNull(raw?.length),
+    width: numOrNull(raw?.width),
+    height: numOrNull(raw?.height),
+    total_stock: numOrNull(raw?.total_stock),
+    track_inventory: !!raw?.track_inventory,
+    allow_out_of_stock_purchases: !!raw?.allow_out_of_stock_purchases,
+    is_featured: !!raw?.is_featured,
+    is_new: !!raw?.is_new,
+    ...simpleInventorySettings(raw),
+  };
+}
+
+/** out_of_stock_reallocate / show_low_stock live on the default variant; product-level values win when present. */
+function simpleInventorySettings(raw: any): Pick<InventoryForm, 'out_of_stock_reallocate' | 'show_low_stock'> {
+  const variant =
+    raw?.default_variant ?? (Array.isArray(raw?.variants) ? raw.variants.find((v: any) => v?.is_default === true || v?.is_default === 1) : undefined);
+  // Explicit null threshold means "use the store's threshold", so only fall back when absent.
+  const threshold = raw?.show_low_stock !== undefined ? raw.show_low_stock : variant?.show_low_stock;
+  return {
+    out_of_stock_reallocate: (raw?.out_of_stock_reallocate ?? variant?.out_of_stock_reallocate) ?? true,
+    show_low_stock: numOrNull(threshold),
+  };
+}
+
+export interface LoadedProduct {
+  id: number;
+  productType: string;
+  editable: boolean;
+  hasVariants: boolean;
+  details: ProductDetailsForm;
+  price: PriceForm;
+  inventory: InventoryForm;
+  /** Raw variants array from the product response (ids/skus are needed to update variants). */
+  rawVariants: any[];
+}
+
+/** The product may be in payload or payload.data. */
+export function productFromEnvelope(env: any): any {
+  const p = env?.payload;
+  if (p?.data && typeof p.data === 'object' && !Array.isArray(p.data)) return p.data;
+  return p ?? env;
+}
+
+// ---------- API calls ----------
+
+export interface ProductListQuery {
+  search?: string;
+  status?: ProductStatus | '';
+  page?: number;
+  per_page?: number;
+  sort_by?: 'newest' | 'oldest' | 'price_low_to_high' | 'price_high_to_low' | '';
+  stock_status?: 'all' | 'in_stock' | 'out_of_stock' | 'low_stock' | '';
+  min_price?: number | null;
+  max_price?: number | null;
+  category_id?: number | null;
+}
+
+export async function listProducts(client: ApiClient, q: ProductListQuery) {
+  const env = await client.get('/api/merchant/products', { query: q as Record<string, any> });
+  return listOf(env);
+}
+
+export async function loadProduct(client: ApiClient, id: number, lang: Lang): Promise<LoadedProduct> {
+  const first = productFromEnvelope(await client.get(`/api/merchant/products/${id}`, { lang }));
+  let i18n: Record<(typeof TRANSLATABLE)[number], I18n>;
+  if (needsSecondLanguage(first)) {
+    const other: Lang = lang === 'en' ? 'ar' : 'en';
+    const second = productFromEnvelope(await client.get(`/api/merchant/products/${id}`, { lang: other }));
+    i18n = lang === 'en' ? mergeLanguages(first, second) : mergeLanguages(second, first);
+  } else {
+    i18n = mergeLanguages(first, first);
+  }
+  const type = productType(first);
+  return {
+    id: Number(first.id ?? id),
+    productType: type,
+    editable: type === 'physical',
+    hasVariants: hasVariants(first),
+    details: detailsFromProduct(first, i18n),
+    price: priceFromProduct(first),
+    inventory: inventoryFromProduct(first),
+    rawVariants: Array.isArray(first?.variants) ? first.variants : [],
+  };
+}
+
+export async function createPhysical(client: ApiClient, f: ProductDetailsForm): Promise<number> {
+  const env = await client.post('/api/merchant/products/physical', buildCreatePayload(f));
+  const d: any = dataOf(env);
+  const id = Number(d?.id ?? d?.product?.id);
+  if (!Number.isFinite(id)) throw new Error('Create succeeded but no product id was returned');
+  return id;
+}
+
+export async function updateDetails(client: ApiClient, id: number, f: ProductDetailsForm) {
+  return client.put(`/api/merchant/products/${id}`, buildUpdatePayload(f));
+}
+
+export async function updatePrice(client: ApiClient, id: number, p: PriceForm) {
+  return client.put(`/api/merchant/products/${id}/price`, buildPricePayload(p));
+}
+
+export async function updateInventory(client: ApiClient, id: number, inv: InventoryForm, hasVariantsFlag: boolean) {
+  return client.put(`/api/merchant/products/${id}/inventory`, buildInventoryPayload(inv, { hasVariants: hasVariantsFlag }));
+}
+
+export interface UploadResult {
+  path: string;
+  url: string;
+}
+
+export async function uploadImage(client: ApiClient, file: Blob, filename: string): Promise<UploadResult> {
+  const form = new FormData();
+  form.append('file', file, filename);
+  form.append('folder', 'product');
+  form.append('context', 'product');
+  const env = await client.upload('/api/files/upload', form);
+  const d: any = dataOf(env);
+  if (!d?.path) throw new Error('Upload succeeded but no file path was returned');
+  return { path: String(d.path), url: String(d.url ?? '') };
+}
+
+export type LookupKind = 'categories' | 'collections' | 'brands' | 'hs-codes' | 'attributes' | 'warehouses';
+
+const LOOKUP_PATHS: Record<LookupKind, string> = {
+  categories: '/api/merchant/categories',
+  collections: '/api/merchant/collections',
+  brands: '/api/merchant/brands',
+  'hs-codes': '/api/merchant/harmonized-system-codes',
+  attributes: '/api/merchant/attributes',
+  warehouses: '/api/merchant/warehouses',
+};
+
+/**
+ * Same requests as the merchant dashboard's product page (productLookups.ts):
+ * all categories; active brands, HS codes and collections; 200 per page.
+ * Products can only be attached to manual collections.
+ */
+const LOOKUP_QUERY: Record<LookupKind, Record<string, string | number | boolean>> = {
+  categories: { per_page: 200 },
+  brands: { status: true, per_page: 200 },
+  'hs-codes': { status: true, per_page: 200 },
+  collections: { status: true, per_page: 200, collection_type: 'manual' },
+  attributes: { per_page: 200, order_by: 'name:asc' },
+  warehouses: { per_page: 200 },
+};
+
+/** Which items the form may offer (dashboard rules). */
+function lookupAllowed(kind: LookupKind, item: any): boolean {
+  if (!isActiveItem(item)) return false;
+  if (kind === 'collections') return collectionType(item) === 'manual';
+  return true;
+}
+
+/**
+ * The list request already asks for collection_type=manual. The documented list item has no
+ * collection_type field, so when it is missing: rule-based (has conditions) = automated, else manual.
+ */
+export function collectionType(item: any): 'manual' | 'automated' {
+  const t = String(item?.collection_type ?? item?.type ?? '').trim().toLowerCase();
+  if (t === 'manual' || t === 'automated') return t;
+  return Array.isArray(item?.conditions) && item.conditions.length > 0 ? 'automated' : 'manual';
+}
+
+export interface LookupOption {
+  id: number;
+  label: I18n;
+}
+
+function labelOf(item: any): I18n {
+  const n = item?.name ?? item?.title;
+  const base = n && typeof n === 'object' ? { en: String(n.en ?? ''), ar: String(n.ar ?? '') } : { en: String(n ?? ''), ar: String(n ?? '') };
+  const fallback = `#${item?.id}`;
+  if (item?.code) {
+    const d = item.description && typeof item.description === 'object' ? item.description : null;
+    const desc = { en: String(d?.en ?? (typeof item.description === 'string' ? item.description : '')).trim(), ar: String(d?.ar ?? (typeof item.description === 'string' ? item.description : '')).trim() };
+    return {
+      en: [String(item.code).trim(), desc.en || desc.ar].filter(Boolean).join(' - ') || fallback,
+      ar: [String(item.code).trim(), desc.ar || desc.en].filter(Boolean).join(' - ') || fallback,
+    };
+  }
+  return { en: base.en.trim() || base.ar.trim() || fallback, ar: base.ar.trim() || base.en.trim() || fallback };
+}
+
+/** Loads all pages of a lookup list (200 per page, capped at 20 pages). */
+export async function loadLookup(client: ApiClient, kind: LookupKind): Promise<LookupOption[]> {
+  const out: LookupOption[] = [];
+  for (let page = 1; page <= 20; page++) {
+    const { items, meta } = listOf(await client.get(LOOKUP_PATHS[kind], { query: { ...LOOKUP_QUERY[kind], page } }));
+    for (const it of items) {
+      if (!lookupAllowed(kind, it)) continue;
+      const id = Number(it?.id);
+      if (Number.isFinite(id)) out.push({ id, label: labelOf(it) });
+    }
+    if (page >= meta.lastPage || items.length === 0) break;
+  }
+  return out;
+}

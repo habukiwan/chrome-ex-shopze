@@ -1,10 +1,15 @@
 <script setup lang="ts">
-import { reactive, ref, computed, onMounted } from 'vue';
+import { reactive, ref, computed, onMounted, watch } from 'vue';
 import { send } from '../../shared/messages';
+import { matchOption, type AttributeInfo, type OptionInfo } from '../../shared/api/variants';
+import type { I18n } from '../../shared/api/products';
 import {
   effectiveProduct,
+  optionKey,
+  pickAttributes,
   preflightImport,
   productKind,
+  riyaColors,
   textsFor,
   variantPrices,
   variantRows,
@@ -21,7 +26,7 @@ import FieldErrors from '../../ui/FieldErrors.vue';
 import { describeError, infoOf } from '../../ui/errors';
 import { useLookups } from '../../ui/useLookups';
 import type { ApiErrorInfo } from '../../shared/api/errors';
-import IdChecks from './IdChecks.vue';
+import LookupSelect from './LookupSelect.vue';
 
 const props = defineProps<{ record: ImportRecord }>();
 const emit = defineEmits<{ (e: 'close'): void; (e: 'saved', all: Record<string, ImportRecord>): void }>();
@@ -46,6 +51,10 @@ const form = reactive({
   status: a.status ?? 'default',
   dims: { weight: null, length: null, width: null, height: null, ...(a.dimensions ?? {}) } as Dimensions,
   kind: (a.productKind ?? 'auto') as 'auto' | 'simple' | 'alternative',
+  colorAttr: a.variantAttrs?.colorAttributeId ? String(a.variantAttrs.colorAttributeId) : 'auto',
+  sizeAttr: a.variantAttrs?.sizeAttributeId ? String(a.variantAttrs.sizeAttributeId) : 'auto',
+  /** optionKey → 'auto' | '<option id>' */
+  optionChoice: Object.fromEntries(Object.entries(a.variantAttrs?.options ?? {}).map(([k, v]) => [k, String(v)])) as Record<string, string>,
 });
 const rows = variantRows(eff);
 const autoKind = productKind({ ...props.record, assign: { ...a, productKind: undefined } });
@@ -57,6 +66,73 @@ const dialog = ref<HTMLDialogElement | null>(null);
 const defaultCategoryIds = ref<number[]>([]);
 const settings = ref<ImportSettings>({ categoryIds: [], status: 'draft' });
 const settingsLoaded = ref(false);
+
+// ---------- variant attributes: Riya colour / size → Shopsze attribute + option ----------
+const attrs = ref<AttributeInfo[]>([]);
+const attrsLoading = ref(false);
+const attrsError = ref<ApiErrorInfo | null>(null);
+const optionsByAttr = reactive<Record<number, { items: OptionInfo[]; loading: boolean; error: ApiErrorInfo | null }>>({});
+const isAlt = computed(() => rows.length > 0 && (form.kind === 'alternative' || (form.kind === 'auto' && autoKind === 'alternative')));
+const attrItems = computed(() => attrs.value.map((x) => ({ id: x.id, label: { en: x.name || x.key, ar: x.name || x.key } })));
+const selId = (v: string) => (/^\d+$/.test(v) ? Number(v) : null);
+const picked = computed(() =>
+  pickAttributes(attrs.value, settings.value, { colorAttributeId: selId(form.colorAttr), sizeAttributeId: selId(form.sizeAttr) }),
+);
+const attrName = (id: number | null) => attrs.value.find((x) => x.id === id)?.name ?? (id ? `#${id}` : '');
+
+type ValueRow = { kind: 'color' | 'size'; value: I18n; attributeId: number | null; key: string };
+const valueRows = computed<ValueRow[]>(() => {
+  const out: ValueRow[] = [];
+  const add = (kind: 'color' | 'size', list: I18n[], attributeId: number | null) => {
+    for (const value of list) out.push({ kind, value, attributeId, key: attributeId ? optionKey(attributeId, value) : '' });
+  };
+  if (rows.some((r) => r.color)) add('color', riyaColors(eff).map((c) => c.name), picked.value.color);
+  if (rows.some((r) => r.size)) add('size', (eff.sizes ?? []).map((s) => s.name), picked.value.size);
+  return out;
+});
+
+async function loadOptions(id: number | null) {
+  if (!id || optionsByAttr[id]) return;
+  optionsByAttr[id] = { items: [], loading: true, error: null };
+  try {
+    optionsByAttr[id].items = await send('attributes/options', { attributeId: id });
+  } catch (e) {
+    optionsByAttr[id].error = infoOf(e);
+  } finally {
+    optionsByAttr[id].loading = false;
+  }
+}
+watch(
+  () => [isAlt.value, picked.value.color, picked.value.size] as const,
+  ([alt, c, s]) => {
+    if (!alt) return;
+    loadOptions(c);
+    loadOptions(s);
+  },
+  { immediate: true },
+);
+async function loadAttrs() {
+  if (attrsLoading.value || attrs.value.length) return;
+  attrsLoading.value = true;
+  attrsError.value = null;
+  try {
+    attrs.value = await send('attributes/list', {});
+  } catch (e) {
+    attrsError.value = infoOf(e);
+  } finally {
+    attrsLoading.value = false;
+  }
+}
+watch(isAlt, (alt) => alt && loadAttrs(), { immediate: true });
+
+function optionItems(id: number | null) {
+  return (id && optionsByAttr[id]?.items.map((o) => ({ id: o.id, label: o.label }))) || [];
+}
+function autoHint(r: ValueRow): string {
+  if (!r.attributeId) return '';
+  const hit = matchOption(optionsByAttr[r.attributeId]?.items ?? [], [r.value.en, r.value.ar]);
+  return hit ? t('matchedTo', { x: loc(hit.label) }) : t('willCreateOption');
+}
 
 onMounted(async () => {
   (['categories', 'collections', 'brands'] as const).forEach((k) => load(k));
@@ -111,6 +187,14 @@ function buildAssign(): ImportAssign | null {
   if (form.status === 'draft' || form.status === 'published') out.status = form.status;
   if (DIM_KEYS.some((k) => form.dims[k] !== null)) out.dimensions = { ...form.dims };
   if (form.kind !== 'auto') out.productKind = form.kind;
+  const options: Record<string, number> = {};
+  for (const r of valueRows.value) {
+    const id = selId(form.optionChoice[r.key] ?? 'auto');
+    if (r.key && id) options[r.key] = id;
+  }
+  const colorAttributeId = selId(form.colorAttr);
+  const sizeAttributeId = selId(form.sizeAttr);
+  if (colorAttributeId || sizeAttributeId || Object.keys(options).length) out.variantAttrs = { colorAttributeId, sizeAttributeId, options };
   return Object.keys(out).length ? out : null;
 }
 
@@ -251,11 +335,13 @@ function close() {
         </div>
         <table v-if="rows.length && (form.kind === 'alternative' || (form.kind === 'auto' && autoKind === 'alternative'))" class="small" style="margin-top: 6px">
           <thead>
-            <tr><th>{{ t('name') }}</th><th>{{ t('sku') }}</th><th>{{ t('price') }}</th><th>{{ t('stock') }}</th><th>{{ t('barcode') }}</th></tr>
+            <tr><th>{{ t('name') }}</th><th>{{ t('colorCol') }}</th><th>{{ t('sizeCol') }}</th><th>{{ t('sku') }}</th><th>{{ t('price') }}</th><th>{{ t('stock') }}</th><th>{{ t('barcode') }}</th></tr>
           </thead>
           <tbody>
             <tr v-for="r in rows" :key="r.sku">
               <td>{{ loc(r.name) }}</td>
+              <td><bdi>{{ r.color ? loc(r.color) : '—' }}</bdi></td>
+              <td><bdi>{{ r.size ? loc(r.size) : '—' }}</bdi></td>
               <td class="ltr">{{ r.sku }}</td>
               <td class="nowrap">
                 {{ variantPrices({ ...eff, price: form.price, compareAtPrice: form.compareAtPrice }).salePrice ?? variantPrices({ ...eff, price: form.price, compareAtPrice: form.compareAtPrice }).price }}
@@ -267,6 +353,60 @@ function close() {
           </tbody>
         </table>
       </div>
+
+      <fieldset v-if="isAlt" class="group">
+        <legend>{{ t('variantAttributes') }}</legend>
+        <p class="muted small" style="margin: 0 0 8px">{{ t('variantAttributesHelp') }}</p>
+        <p v-if="attrsError" class="alert err small">{{ describeError(attrsError) }}</p>
+        <div class="grid2">
+          <div v-if="rows.some((r) => r.color)" class="field"><span id="ie-color-attr">{{ t('colorAttribute') }}</span>
+            <LookupSelect
+              v-model="form.colorAttr"
+              :items="attrItems"
+              :loading="attrsLoading"
+              :extra="[{ value: 'auto', label: `${t('autoDetect')}${form.colorAttr === 'auto' && picked.color ? ` (${attrName(picked.color)})` : ''}` }]"
+              aria-labelledby="ie-color-attr"
+            />
+          </div>
+          <div v-if="rows.some((r) => r.size)" class="field"><span id="ie-size-attr">{{ t('sizeAttribute') }}</span>
+            <LookupSelect
+              v-model="form.sizeAttr"
+              :items="attrItems"
+              :loading="attrsLoading"
+              :extra="[{ value: 'auto', label: `${t('autoDetect')}${form.sizeAttr === 'auto' && picked.size ? ` (${attrName(picked.size)})` : ''}` }]"
+              aria-labelledby="ie-size-attr"
+            />
+          </div>
+        </div>
+        <p v-if="picked.color && picked.size && picked.color === picked.size && rows.some((r) => r.color)" class="alert err small" role="alert">
+          {{ t('colorAttribute') }} = {{ t('sizeAttribute') }} ({{ attrName(picked.size) }})
+        </p>
+        <table class="small" style="margin-top: 8px">
+          <thead>
+            <tr><th>{{ t('riyaValue') }}</th><th>{{ t('attributes') }}</th><th>{{ t('shopszeOption') }}</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in valueRows" :key="r.kind + loc(r.value)">
+              <td><bdi>{{ loc(r.value) }}</bdi></td>
+              <td>{{ r.attributeId ? attrName(r.attributeId) : t('noAttribute') }}</td>
+              <td style="min-inline-size: 240px">
+                <template v-if="r.attributeId">
+                  <LookupSelect
+                    :model-value="form.optionChoice[r.key] ?? 'auto'"
+                    :items="optionItems(r.attributeId)"
+                    :loading="optionsByAttr[r.attributeId]?.loading"
+                    :extra="[{ value: 'auto', label: t('autoMatch') }]"
+                    :aria-label="`${t('shopszeOption')}: ${loc(r.value)}`"
+                    @update:model-value="form.optionChoice[r.key] = $event as string"
+                  />
+                  <span v-if="(form.optionChoice[r.key] ?? 'auto') === 'auto'" class="muted small">{{ autoHint(r) }}</span>
+                  <span v-if="optionsByAttr[r.attributeId]?.error" class="small" style="color: var(--danger)">{{ describeError(optionsByAttr[r.attributeId].error!) }}</span>
+                </template>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </fieldset>
 
       <fieldset class="group">
         <legend>{{ t('dimensions') }}</legend>
@@ -288,8 +428,15 @@ function close() {
             {{ t('useDefault') }}
           </label>
         </div>
-        <p v-if="lookups.categories.loading" class="muted small">{{ t('loading') }}</p>
-        <IdChecks :model-value="form.categoryIds" :items="lookups.categories.items" @update:model-value="setCategories" />
+        <LookupSelect
+          multiple
+          :model-value="form.categoryIds"
+          :items="lookups.categories.items"
+          :loading="lookups.categories.loading"
+          :invalid="fe('category_ids').length > 0"
+          aria-labelledby="ie-cat-label"
+          @update:model-value="setCategories($event as number[])"
+        />
         <p id="ie-cat-note" class="note">{{ t('categoriesAppendNote') }}</p>
         <FieldErrors :id="eid('category_ids')" :msgs="fe('category_ids')" />
       </div>
@@ -304,16 +451,25 @@ function close() {
         <p v-if="lookups.collections.loading" class="muted small">{{ t('loading') }}</p>
         <p v-else-if="lookups.collections.error" class="alert err small">{{ describeError(lookups.collections.error) }}</p>
         <p v-else-if="!lookups.collections.items.length" class="muted small">{{ t('noCollections') }}</p>
-        <IdChecks v-else :model-value="form.collectionIds" :items="lookups.collections.items" @update:model-value="setCollections" />
+        <LookupSelect
+          v-else
+          multiple
+          :model-value="form.collectionIds"
+          :items="lookups.collections.items"
+          :aria-label="t('collections')"
+          @update:model-value="setCollections($event as number[])"
+        />
       </div>
-      <label class="field"><span>{{ t('brand') }}</span>
-        <select v-model="form.brand">
-          <option value="default">{{ t('keepCurrent') }}</option>
-          <option value="none">{{ t('none') }}</option>
-          <option v-for="b in lookups.brands.items" :key="b.id" :value="String(b.id)">{{ loc(b.label) }}</option>
-        </select>
+      <div class="field"><span id="ie-brand">{{ t('brand') }}</span>
+        <LookupSelect
+          v-model="form.brand"
+          :items="lookups.brands.items"
+          :loading="lookups.brands.loading"
+          :extra="[{ value: 'default', label: t('keepCurrent') }, { value: 'none', label: t('none') }]"
+          aria-labelledby="ie-brand"
+        />
         <span v-if="record.product.brand" class="muted small">{{ t('riyaBrand') }}: {{ loc(record.product.brand) }}</span>
-      </label>
+      </div>
 
       <div v-if="softIssues.length" class="alert warn">
         {{ t('blocksSending') }}

@@ -20,6 +20,8 @@ export interface ScrapedProduct {
   categoryPath: I18n[];
   /** Riya colour of this product page (Riya shows each colour as its own product). */
   color?: { name: I18n; hex: string | null } | null;
+  /** Every Riya colour of the page (usually one). Variants = colours × sizes, like the dashboard's Generate. */
+  colors?: { name: I18n; hex: string | null; stock: number | null; barcode: string | null }[];
   /** Riya sizes with their own stock and barcode → Shopsze variants (alternative product). */
   sizes?: { name: I18n; stock: number | null; barcode: string | null }[];
   /** 'product' = full data from a product page; 'listing' = card only (no description/barcode/stock). */
@@ -78,8 +80,10 @@ export function originalImageUrl(url: string): string {
 }
 
 function stockAndBarcode(p: any): { totalStock: number | null; barcode: string | null } {
-  const sizes: any[] = Array.isArray(p.sizes) ? p.sizes : [];
-  const colors: any[] = Array.isArray(p.colors) ? p.colors : [];
+  // Same rule as the variants: inactive sizes / colours are not on the page, so not in the stock either.
+  const active = (o: any) => o && o.status !== 0 && o.status !== false && o.status !== '0';
+  const sizes: any[] = Array.isArray(p.sizes) ? p.sizes.filter(active) : [];
+  const colors: any[] = Array.isArray(p.colors) ? p.colors.filter(active) : [];
   let barcode: string | null = null;
   const sum = (list: any[]) => {
     let total = 0;
@@ -137,13 +141,31 @@ export function normalizeRiyaProduct(p: any, origin: string, completeness: 'prod
     const fb = str(o?.translated_name ?? o?.name_tr ?? (typeof o?.name === 'string' ? o.name : ''));
     return { en: str(n?.en ?? n?.or) || fb, ar: str(n?.ar) || fb };
   };
-  const colors: any[] = completeness === 'product' && Array.isArray(p.colors) ? p.colors : [];
-  const sizes =
+  // Only what the Riya page shows: inactive sizes / colours (status 0 / false) are not offered there.
+  const shown = (o: any) => o && o.status !== 0 && o.status !== false && o.status !== '0';
+  /** One entry per name (a size listed twice must not become two variants). */
+  const uniqueByName = <T extends { name: I18n }>(list: T[]): T[] => {
+    const seen = new Set<string>();
+    return list.filter((x) => {
+      const k = `${x.name.en}|${x.name.ar}`.trim().toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  };
+  const colors: any[] = completeness === 'product' && Array.isArray(p.colors) ? p.colors.filter(shown) : [];
+  type Opt = { name: I18n; stock: number | null; barcode: string | null };
+  const sizes: Opt[] =
     completeness === 'product' && Array.isArray(p.sizes)
-      ? p.sizes
-          .map((s: any) => ({ name: optionName(s), stock: num(s?.pivot?.inStock), barcode: s?.pivot?.barcode ? str(s.pivot.barcode) : null }))
-          .filter((s: { name: I18n }) => s.name.en || s.name.ar)
+      ? uniqueByName<Opt>(
+          (p.sizes as any[])
+            .filter(shown)
+            .map((s: any): Opt => ({ name: optionName(s), stock: num(s?.pivot?.inStock), barcode: s?.pivot?.barcode ? str(s.pivot.barcode) : null }))
+            .filter((s) => s.name.en || s.name.ar),
+        )
       : [];
+  const sizeStocks = sizes.map((x) => x.stock).filter((n): n is number => n !== null);
+  const sizeTotal = sizeStocks.length ? sizeStocks.reduce((a, b) => a + b, 0) : null;
   return {
     sku: str(p.sku).trim(),
     riyaId: num(p.id),
@@ -156,10 +178,19 @@ export function normalizeRiyaProduct(p: any, origin: string, completeness: 'prod
     currency: str(p.price?.currency) || 'SAR',
     images,
     barcode,
-    totalStock,
+    // Sum of the sizes the page offers (deduplicated); otherwise the product-level number.
+    totalStock: sizeTotal !== null && sizeTotal > 0 ? sizeTotal : totalStock,
     brand: brand && (brand.en || brand.ar) ? brand : null,
     categoryPath,
     color: colors.length === 1 ? { name: optionName(colors[0]), hex: colors[0]?.color_code ? str(colors[0].color_code) : null } : null,
+    colors: uniqueByName(
+      colors.map((c: any) => ({
+        name: optionName(c),
+        hex: c?.color_code ? str(c.color_code) : null,
+        stock: num(c?.pivot?.inStock),
+        barcode: c?.pivot?.barcode ? str(c.pivot.barcode) : null,
+      })),
+    ).filter((c) => c.name.en || c.name.ar),
     sizes,
     completeness,
     scrapedAt: now.toISOString(),
@@ -207,7 +238,7 @@ export function scrapeHtml(html: string, origin: string, now = new Date()): Page
 export function mergeScraped(prev: ScrapedProduct | undefined, next: ScrapedProduct): ScrapedProduct {
   if (!prev) return next;
   if (next.completeness === 'listing' && prev.completeness === 'product') {
-    return { ...prev, sizes: prev.sizes, color: prev.color, name: next.name.en || next.name.ar ? next.name : prev.name, price: next.price ?? prev.price, compareAtPrice: next.compareAtPrice, scrapedAt: next.scrapedAt };
+    return { ...prev, sizes: prev.sizes, color: prev.color, colors: prev.colors, name: next.name.en || next.name.ar ? next.name : prev.name, price: next.price ?? prev.price, compareAtPrice: next.compareAtPrice, scrapedAt: next.scrapedAt };
   }
   return next;
 }

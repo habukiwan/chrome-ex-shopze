@@ -78,6 +78,7 @@ function server(opts: ServerOpts = {}) {
       respond: () => ok({ items: [{ id: 3, key: 'color', name: 'Color', type: 'color', is_color: true }, { id: 4, key: 'size', name: 'Size', type: 'select' }], meta: { lastPage: 1 } }),
     },
     { method: 'GET', match: '/api/merchant/attribute-options', respond: () => ok({ items: [], meta: { lastPage: 1 } }) },
+    { method: 'POST', match: '/api/merchant/attribute-options', respond: (c) => ({ status: 201, json: { success: true, payload: { data: { id: 90, attribute_id: c.body.attribute_id } } } }) },
     { method: 'GET', match: '/api/merchant/warehouses', respond: () => ok({ items: [{ id: 9, name: 'Main' }], meta: { lastPage: 1 } }) },
     {
       method: 'POST',

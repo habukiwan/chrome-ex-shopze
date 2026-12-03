@@ -14,7 +14,8 @@ import {
 import { API_BASE_URL } from '../shared/config';
 import type { AuthState, MessageMap, MessageType, Reply } from '../shared/messages';
 import { Store } from '../shared/storage';
-import { syncImport, upsertScraped, type Dimensions, type ImportAssign } from '../shared/riya/sync';
+import { syncImport, upsertScraped, type Dimensions, type ImportAssign, type VariantAttrMap } from '../shared/riya/sync';
+import { loadAttributeOptions, loadAttributes } from '../shared/api/variants';
 
 function cleanIds(ids: unknown[]): number[] {
   return [...new Set(ids.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
@@ -28,6 +29,13 @@ function cleanDims(d: Partial<Dimensions>, prev?: Dimensions): Dimensions {
     return prev?.[k] ?? null;
   };
   return { weight: val('weight'), length: val('length'), width: val('width'), height: val('height') };
+}
+
+function cleanVariantAttrs(m: VariantAttrMap): VariantAttrMap {
+  const id = (v: unknown) => (Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : null);
+  const options: Record<string, number> = {};
+  for (const [k, v] of Object.entries(m.options ?? {})) if (typeof k === 'string' && id(v)) options[k] = id(v)!;
+  return { colorAttributeId: id(m.colorAttributeId), sizeAttributeId: id(m.sizeAttributeId), options };
 }
 
 export interface BackgroundDeps {
@@ -157,6 +165,12 @@ export function createBackground(deps: BackgroundDeps) {
       return uploadImage(client, new Blob([bytes], { type }), name);
     },
     'lookups/load': ({ kind }) => loadLookup(client, kind),
+    'attributes/list': () => loadAttributes(client),
+    'attributes/options': ({ attributeId }) => {
+      const id = Number(attributeId);
+      if (!Number.isInteger(id) || id <= 0) throw new Error('Invalid attribute');
+      return loadAttributeOptions(client, id);
+    },
 
     'imports/save': async ({ products }) => {
       const valid = products.filter((p) => p && typeof p.sku === 'string' && p.sku.trim());
@@ -202,6 +216,7 @@ export function createBackground(deps: BackgroundDeps) {
             categoryIds: assign.categoryIds && cleanIds(assign.categoryIds),
             collectionIds: assign.collectionIds && cleanIds(assign.collectionIds),
             dimensions: assign.dimensions && cleanDims(assign.dimensions),
+            variantAttrs: assign.variantAttrs && cleanVariantAttrs(assign.variantAttrs),
           };
         }
         if (rec.sync.shopszeId !== null) rec.sync.dirty = true;

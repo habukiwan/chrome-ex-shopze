@@ -11,6 +11,7 @@ import type {
   UploadResult,
 } from './api/products';
 import type { ListMeta } from './api/client';
+import type { AttributeInfo, OptionInfo } from './api/variants';
 import type { ScrapedProduct } from './riya/parse';
 import type { ImportAssign, ImportEdits, ImportRecord, ImportSettings } from './riya/sync';
 import type { Lang } from './config';
@@ -42,6 +43,8 @@ export interface MessageMap {
   'products/updateInventory': { req: { id: number; inventory: InventoryForm; hasVariants: boolean }; res: {} };
   'files/upload': { req: { name: string; type: string; base64: string }; res: UploadResult };
   'lookups/load': { req: { kind: LookupKind }; res: LookupOption[] };
+  'attributes/list': { req: {}; res: AttributeInfo[] };
+  'attributes/options': { req: { attributeId: number }; res: OptionInfo[] };
 
   'imports/save': { req: { products: ScrapedProduct[] }; res: { saved: number; total: number } };
   'imports/list': { req: {}; res: Record<string, ImportRecord> };

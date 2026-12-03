@@ -72,6 +72,11 @@ function setup(
     { method: 'GET', match: '/api/merchant/warehouses', respond: () => ok({ items: [{ id: 9, name: 'Main' }], meta: { lastPage: 1 } }) },
     {
       method: 'POST',
+      match: '/api/merchant/attribute-options',
+      respond: (c) => ({ status: 201, json: { success: true, payload: { data: { id: 90, attribute_id: c.body.attribute_id, name: c.body.name } } } }),
+    },
+    {
+      method: 'POST',
       match: '/api/merchant/products/321/variants',
       respond: (c) => {
         const made = (c.body as any[]).map((v, i) => ({ id: 500 + serverVariants.length + i, sku: v.sku }));
@@ -153,12 +158,22 @@ describe('Riya → Shopsze sync', () => {
       'POST /api/merchant/products/physical',
       'PUT /api/merchant/products/321/price',
       'PUT /api/merchant/products/321/inventory',
+      // Options missing on Shopsze (the colour, sizes other than "S") are created once each before the variants.
+      ...Array(product.sizes!.length).fill('POST /api/merchant/attribute-options'),
       'POST /api/merchant/products/321/variants',
     ]);
+    const optCreate = calls.find((c) => c.method === 'POST' && c.url.endsWith('/attribute-options'))!;
+    expect(optCreate.body).toEqual({
+      attribute_id: 3,
+      name: { en: product.color!.name.en, ar: product.color!.name.ar || product.color!.name.en },
+      ...(product.color!.hex ? { hex_code: product.color!.hex } : {}),
+    });
 
     const create = calls.find((c) => c.url.endsWith('/physical'))!;
-    expect(create.body.inner_product_type).toBe('alternative');
+    // Like the dashboard: no inner_product_type (backend default simple, variants step makes it alternative).
+    expect('inner_product_type' in create.body).toBe(false);
     expect(create.body.status).toBe('draft');
+    expect(create.body.media.map((m: any) => m.file_path)).toEqual(r.data[SKU].sync.uploaded.map((u: any) => u.path));
 
     const inv = calls.find((c) => c.url.endsWith('/321/inventory'))!;
     expect('out_of_stock_reallocate' in inv.body).toBe(false); // variants own it
@@ -178,11 +193,12 @@ describe('Riya → Shopsze sync', () => {
       sort_order: 0,
       out_of_stock_reallocate: true,
     });
-    // Colour: no existing option → created by name; Size "S" matched to option 41.
+    // Colour: created option 90; Size "S" matched to option 41. Always attribute_id + option_id.
     expect(first.attributes).toEqual([
-      { attribute_id: 3, option_id: null, option: product.color!.name.en },
-      { attribute_id: 4, option_id: 41 },
+      { attribute_id: 3, option_id: 90, is_default: false },
+      { attribute_id: 4, option_id: 41, is_default: false },
     ]);
+    expect(variants.every((v) => v.attributes.every((a: any) => Number.isInteger(a.option_id) && !('option' in a)))).toBe(true);
     expect(variants.slice(1).every((v) => v.is_default === 0)).toBe(true);
     expect(rec.sync.variantIds[`${SKU}-S`]).toBe(500);
   });
@@ -208,7 +224,7 @@ describe('Riya → Shopsze sync', () => {
     await call('imports/save', { products: [{ ...product, sizes: product.sizes!.slice(0, 1) }] });
     await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
     await call('imports/sync', { skus: [SKU] });
-    expect(calls.find((c) => c.url.endsWith('/physical'))!.body.inner_product_type).toBe('simple');
+    expect('inner_product_type' in calls.find((c) => c.url.endsWith('/physical'))!.body).toBe(false);
     expect(calls.some((c) => c.url.includes('/321/variants') || c.url.includes('/product-variants/'))).toBe(false);
   });
 
@@ -255,7 +271,9 @@ describe('Riya → Shopsze sync', () => {
     const price = calls.find((c) => c.url.endsWith('/321/price'))!;
     expect(price.body).toEqual({ price: 60.23, compare_at_price: 80.31 });
     const inv = calls.find((c) => c.url.endsWith('/321/inventory'))!;
-    expect(inv.body).toMatchObject({ sku: SKU, barcode: '8682958621166', total_stock: product.totalStock, weight: null, track_inventory: true });
+    // SKU was already set by the create: not sent again (no unique check on an unchanged SKU). Barcode is new → sent.
+    expect('sku' in inv.body).toBe(false);
+    expect(inv.body).toMatchObject({ barcode: '8682958621166', total_stock: product.totalStock, weight: null, track_inventory: true });
   });
 
   it('a failed step keeps the ID; retry resumes without creating twice or re-uploading', async () => {
@@ -587,5 +605,44 @@ describe('Riya → Shopsze sync', () => {
         dimensions: { weight: 1, length: 2, width: 3, height: 4 },
       });
     }
+  });
+
+  it('new product with variants: placeholder default variant is left to the backend for 2+ sizes (POST new, no PUT)', async () => {
+    // Backend creates a simple product with an attribute-less default variant.
+    const { call, calls } = setup({ existingVariants: [{ id: 699, sku: SKU, is_default: true, values: [] }] });
+    await call('imports/save', { products: [product] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    await call('imports/sync', { skus: [SKU] });
+    const post = calls.find((c) => c.method === 'POST' && c.url.endsWith('/321/variants'))!;
+    expect(post.body).toHaveLength(product.sizes!.length);
+    expect(post.body.filter((v: any) => v.is_default === 1)).toHaveLength(1);
+    expect(calls.some((c) => c.method === 'PUT' && c.url.includes('/product-variants/699'))).toBe(false);
+  });
+
+  it('a single new size reuses the placeholder default variant (PUT) instead of leaving it empty', async () => {
+    const one = { ...product, sizes: product.sizes!.slice(0, 1) };
+    const { call, calls } = setup({ existingVariants: [{ id: 699, sku: SKU, is_default: true, values: [] }] });
+    await call('imports/save', { products: [one] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    await call('imports/edit', { sku: SKU, edits: null, assign: { productKind: 'alternative' } });
+    await call('imports/sync', { skus: [SKU] });
+    const put = calls.find((c) => c.method === 'PUT' && c.url.includes('/product-variants/699'));
+    expect(put).toBeTruthy();
+    expect(put!.body.attributes.length).toBeGreaterThan(0);
+    expect(calls.some((c) => c.method === 'POST' && c.url.endsWith('/321/variants'))).toBe(false);
+  });
+
+  it('variants POST (new) runs before the PUTs of existing variants, like the dashboard', async () => {
+    const sized = { ...product, sizes: [{ name: { en: 'S', ar: '' }, stock: 1, barcode: null }, { name: { en: 'M', ar: '' }, stock: 1, barcode: null }, { name: { en: 'L', ar: '' }, stock: 1, barcode: null }] };
+    const { call, calls, kv } = setup({ existingVariants: [{ id: 700, sku: `${SKU}-S`, values: [{ id: 1 }] }] });
+    await call('imports/save', { products: [sized] });
+    await call('imports/settings/set', { settings: { categoryIds: [77], status: 'draft' } });
+    const all: any = await kv.get('riyaImports');
+    all[SKU].sync.shopszeId = 321;
+    all[SKU].sync.status = 'synced';
+    await kv.set('riyaImports', all);
+    await call('imports/sync', { skus: [SKU] });
+    const seq = calls.filter((c) => c.url.includes('/variants') && c.method !== 'GET' || c.url.includes('/product-variants/')).map((c) => c.method);
+    expect(seq).toEqual(['POST', 'PUT']);
   });
 });

@@ -2,8 +2,8 @@
 import { computed, nextTick, ref, watch } from 'vue';
 import type { Dimensions, ImportAssign } from '../../shared/riya/sync';
 import type { LookupOption } from '../../shared/api/products';
-import { t, loc, type MsgKey } from '../../ui/i18n';
-import IdChecks from './IdChecks.vue';
+import { t, type MsgKey } from '../../ui/i18n';
+import LookupSelect from './LookupSelect.vue';
 
 /**
  * One popup to set categories, collections, brand, status and weight/size for all selected imports at once.
@@ -99,28 +99,28 @@ function apply() {
       <p class="muted small" style="margin: 0">{{ t('bulkIntro') }}</p>
 
       <section class="card stack bulk-section" :class="{ on: touched.categories }">
-        <h3>{{ t('categories') }}</h3>
-        <IdChecks v-model="categoryIds" :items="categories.items" />
-        <p v-if="categories.loading" class="muted small">{{ t('loading') }}</p>
+        <h3 id="bulk-cat">{{ t('categories') }}</h3>
+        <LookupSelect v-model="categoryIds" multiple :items="categories.items" :loading="categories.loading" aria-labelledby="bulk-cat" :placeholder="t('bulkKeep')" />
         <p class="note">{{ t('categoriesAppendNote') }}</p>
       </section>
 
       <section class="card stack bulk-section" :class="{ on: touched.collections }">
-        <h3>{{ t('collections') }}</h3>
-        <IdChecks v-model="collectionIds" :items="collections.items" />
-        <p v-if="collections.loading" class="muted small">{{ t('loading') }}</p>
+        <h3 id="bulk-col">{{ t('collections') }}</h3>
+        <LookupSelect v-model="collectionIds" multiple :items="collections.items" :loading="collections.loading" aria-labelledby="bulk-col" :placeholder="t('bulkKeep')" />
       </section>
 
       <div class="grid2">
         <section class="card stack bulk-section" :class="{ on: touched.brand }">
-          <label class="field">
-            <h3>{{ t('brand') }}</h3>
-            <select v-model="brand">
-              <option value="keep">— {{ t('bulkKeep') }} —</option>
-              <option value="none">{{ t('none') }}</option>
-              <option v-for="b in brands.items" :key="b.id" :value="String(b.id)">{{ loc(b.label) }}</option>
-            </select>
-          </label>
+          <div class="field">
+            <h3 id="bulk-brand">{{ t('brand') }}</h3>
+            <LookupSelect
+              v-model="brand"
+              :items="brands.items"
+              :loading="brands.loading"
+              :extra="[{ value: 'keep', label: `— ${t('bulkKeep')} —` }, { value: 'none', label: t('none') }]"
+              aria-labelledby="bulk-brand"
+            />
+          </div>
         </section>
         <section class="card stack bulk-section" :class="{ on: touched.status }">
           <label class="field">

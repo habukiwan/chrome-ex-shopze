@@ -9,11 +9,9 @@ import type { LookupKind } from '../../shared/api/products';
 import { t, loc, tParts, joinList, fieldLabel, type MsgKey } from '../../ui/i18n';
 import { describeError, infoOf } from '../../ui/errors';
 import { useLookups } from '../../ui/useLookups';
-import IdChecks from './IdChecks.vue';
 import BulkAssignDialog from './BulkAssignDialog.vue';
 import ImportEditor from './ImportEditor.vue';
 
-const emit = defineEmits<{ (e: 'edit', id: number): void }>();
 
 const records = ref<Record<string, ImportRecord>>({});
 const settings = ref<ImportSettings>({ categoryIds: [], status: 'draft' });
@@ -77,10 +75,6 @@ function variantTitle(r: ImportRecord): string {
     .join('\n');
 }
 
-const selId = (e: Event) => {
-  const v = (e.target as HTMLSelectElement).value;
-  return v === '' ? null : Number(v);
-};
 onUnmounted(() => chrome.storage.onChanged.removeListener(onChanged));
 
 watch(
@@ -175,55 +169,6 @@ function fmt(n: number | null) {
 <template>
   <div class="stack">
     <p class="muted">{{ t('importsHelp') }}</p>
-
-    <section class="card stack">
-      <h2>{{ t('sendSettings') }}</h2>
-      <p class="muted small" style="margin: 0">{{ t('defaultsHelp') }}</p>
-      <div role="group" aria-labelledby="ri-cat-label">
-        <div id="ri-cat-label" class="small" style="font-weight: 600">{{ t('targetCategories') }}</div>
-        <p class="note" style="margin-block-end: 4px">{{ t('categoriesAppendNote') }}</p>
-        <p v-if="lookups.categories.loading" class="muted">{{ t('loading') }}</p>
-        <div v-else-if="lookups.categories.error" class="alert err">
-          {{ describeError(lookups.categories.error) }}
-          <button @click="load('categories', true)">{{ t('retry') }}</button>
-        </div>
-        <IdChecks v-else v-model="settings.categoryIds" :items="lookups.categories.items" />
-      </div>
-      <fieldset class="group">
-        <legend>{{ t('sendAs') }}</legend>
-        <div class="row">
-          <label class="row"><input v-model="settings.status" type="radio" value="draft" /> {{ t('draft') }}</label>
-          <label class="row"><input v-model="settings.status" type="radio" value="published" /> {{ t('published') }}</label>
-        </div>
-      </fieldset>
-      <div>
-        <div class="small" style="font-weight: 600">{{ t('variantsSettings') }}</div>
-        <p class="muted small" style="margin: 2px 0 8px">{{ t('variantsSettingsHelp') }}</p>
-        <div class="grid4">
-          <label class="field">
-            <span>{{ t('warehouse') }}</span>
-            <select :value="settings.warehouseId ?? ''" @change="settings.warehouseId = selId($event)">
-              <option value="">{{ t('autoFirst') }}</option>
-              <option v-for="w in lookups.warehouses.items" :key="w.id" :value="w.id">{{ loc(w.label) }}</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>{{ t('sizeAttribute') }}</span>
-            <select :value="settings.sizeAttributeId ?? ''" @change="settings.sizeAttributeId = selId($event)">
-              <option value="">{{ t('autoDetect') }}</option>
-              <option v-for="a in lookups.attributes.items" :key="a.id" :value="a.id">{{ loc(a.label) }}</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>{{ t('colorAttribute') }}</span>
-            <select :value="settings.colorAttributeId ?? ''" @change="settings.colorAttributeId = selId($event)">
-              <option value="">{{ t('autoDetect') }}</option>
-              <option v-for="a in lookups.attributes.items" :key="a.id" :value="a.id">{{ loc(a.label) }}</option>
-            </select>
-          </label>
-        </div>
-      </div>
-    </section>
 
     <div v-if="error" class="alert err" role="alert">{{ describeError(error) }}</div>
 
@@ -334,7 +279,6 @@ function fmt(n: number | null) {
                     {{ sendingSku === r.product.sku ? t('st_syncing') : r.sync.status === 'synced' ? t('resend2') : r.sync.status === 'new' ? t('sendOne') : t('retryStep') }}
                   </button>
                   <button :disabled="busy || r.sync.status === 'syncing'" @click="editing = r">{{ t('edit') }}</button>
-                  <button v-if="r.sync.shopszeId" class="link small" @click="emit('edit', r.sync.shopszeId)">{{ t('openInShopsze') }}</button>
                   <button class="danger" :disabled="busy" @click="remove([r.product.sku])">{{ t('remove') }}</button>
                 </div>
               </td>

@@ -421,29 +421,69 @@ export async function listProducts(client: ApiClient, q: ProductListQuery) {
 // given a number, ignores nothing in its unique(sku) rule — so the product's own SKU is reported as
 // "already used". Like the dashboard, every /products/{id}/... call therefore uses the hashed id.
 
+/** numeric id → hashed id (only real hashed ids, never a number). */
 const hashedIds = new Map<number, string>();
+/** Products a server returned without a hashed id (servers that take numeric ids): no extra GETs for them. */
+const numericOnly = new Set<number>();
+/** Set once any response carried a hashed id: from then on a numeric id is never sent to /inventory. */
+let serverUsesHashedIds = false;
+/** Current SKU / barcode of products seen in responses (null = empty on Shopsze). */
+const currentCodes = new Map<number, { sku: string | null; barcode: string | null }>();
+
+const normCode = (v: unknown): string | null => {
+  const s = String(v ?? '').trim();
+  return s ? s.toUpperCase() : null;
+};
 
 function hashedOf(item: any): string | null {
-  const v = item?.id;
-  return typeof v === 'string' && v.trim() && !/^\d+$/.test(v.trim()) ? v.trim() : null;
+  for (const v of [item?.id, item?.hashed_id]) {
+    if (typeof v === 'string' && v.trim() && !/^\d+$/.test(v.trim())) return v.trim();
+  }
+  return null;
 }
 
 /** Remembers numeric id → hashed id for a ProductResource seen in any response. */
 export function rememberProduct(item: any): void {
   const id = productIdOf(item);
   if (id === null) return;
+  if (item && typeof item === 'object' && 'sku' in item) {
+    currentCodes.set(id, { sku: normCode(item.sku), barcode: normCode(item.barcode) });
+  }
   const hash = hashedOf(item);
-  // A response without a hashed id means this server takes the number: remember that too (no extra GETs).
-  if (hash) hashedIds.set(id, hash);
-  else if (!hashedIds.has(id)) hashedIds.set(id, String(id));
+  if (hash) {
+    hashedIds.set(id, hash);
+    numericOnly.delete(id);
+    serverUsesHashedIds = true;
+  } else if (!hashedIds.has(id)) numericOnly.add(id);
 }
 
-/** URL segment for a product: its hashed id (fetched once if not known yet), else the number. */
-export async function productRef(client: ApiClient, id: number): Promise<string> {
+/** Hashed id of a product, if one is known (saved with the import so it survives worker restarts). */
+export function knownHashedId(id: number | null | undefined): string | null {
+  return id ? hashedIds.get(id) ?? null : null;
+}
+
+/** Restores a hashed id saved earlier (e.g. in the import's sync state). */
+export function seedHashedId(id: number | null | undefined, hash: string | null | undefined): void {
+  if (!id || !hash || /^\d+$/.test(hash)) return;
+  hashedIds.set(id, hash);
+  numericOnly.delete(id);
+  serverUsesHashedIds = true;
+}
+
+/**
+ * URL segment for a product: its hashed id (fetched with one GET when not known yet), else the number.
+ * `strict`: the endpoint only works with the hashed id (inventory: its unique-SKU rule decodes the route id
+ * as a hashed id, so a number makes the product's own SKU look "already used") → never send a number
+ * to a server that uses hashed ids; fail with a clear message instead.
+ */
+export async function productRef(client: ApiClient, id: number, opts: { strict?: boolean } = {}): Promise<string> {
   let hash = hashedIds.get(id);
-  if (!hash) {
+  if (!hash && !(numericOnly.has(id) && !(opts.strict && serverUsesHashedIds))) {
     rememberProduct(productFromEnvelope(await client.get(`/api/merchant/products/${id}`, { lang: 'en' })));
     hash = hashedIds.get(id);
+  }
+  if (!hash && opts.strict && serverUsesHashedIds) {
+    throw new Error(`Shopsze did not return the hashed id of product #${id}; the inventory (SKU/stock) update needs it. Send again.`);
   }
   return encodeURIComponent(hash ?? String(id));
 }
@@ -451,6 +491,9 @@ export async function productRef(client: ApiClient, id: number): Promise<string>
 /** Test hook. */
 export function forgetHashedIds(): void {
   hashedIds.clear();
+  currentCodes.clear();
+  numericOnly.clear();
+  serverUsesHashedIds = false;
 }
 
 /**
@@ -494,7 +537,10 @@ export async function findProductBySku(client: ApiClient, sku: string, maxPages 
       const id = productIdOf(it);
       if (id === null) continue;
       const m = { id, deleted: it?.deleted_at != null, productType: String(it?.product_type ?? 'physical'), ownSku: String(it?.sku ?? '') };
-      if (normSku(it?.sku) === want) return { ...m, via: 'product' };
+      if (normSku(it?.sku) === want) {
+        rememberProduct(it);
+        return { ...m, via: 'product' };
+      }
       const vs: any[] = Array.isArray(it?.variants) ? it.variants : [];
       if (!variantHit && vs.some((v) => normSku(v?.sku) === want)) variantHit = { ...m, via: 'variant' };
     }
@@ -547,13 +593,33 @@ export async function loadProduct(client: ApiClient, id: number, lang: Lang): Pr
   };
 }
 
-export async function createPhysical(client: ApiClient, f: ProductDetailsForm): Promise<number> {
+export interface CreatedProduct {
+  /** `product_id` of the response (numeric). */
+  id: number;
+  /** `id` of the response (encrypted hashed id): used in every /products/{id}/... update after the create. */
+  hashedId: string | null;
+  /** Variants the backend created with the product (a simple product gets one attribute-less default variant). */
+  rawVariants: any[];
+}
+
+/**
+ * POST /api/merchant/products/physical — the first call after the images are uploaded.
+ * Response (ProductResource): `{ id: "<hashed>", product_id: 1342, inner_product_type: "simple", variants: [...] }`.
+ */
+export async function createPhysicalProduct(client: ApiClient, f: ProductDetailsForm): Promise<CreatedProduct> {
   const env = await client.post('/api/merchant/products/physical', buildCreatePayload(f));
   const d: any = dataOf(env);
-  const id = productIdOf(d) ?? productIdOf(d?.product);
+  const res = productIdOf(d) !== null ? d : d?.product;
+  const id = productIdOf(res);
   if (id === null) throw new Error('Create succeeded but no product id was returned');
-  rememberProduct(productIdOf(d) !== null ? d : d?.product);
-  return id;
+  rememberProduct(res);
+  // Response without a sku field: the product has what this request just sent.
+  if (!currentCodes.has(id)) currentCodes.set(id, { sku: normCode(f.sku), barcode: null });
+  return { id, hashedId: knownHashedId(id), rawVariants: Array.isArray(res?.variants) ? res.variants : [] };
+}
+
+export async function createPhysical(client: ApiClient, f: ProductDetailsForm): Promise<number> {
+  return (await createPhysicalProduct(client, f)).id;
 }
 
 export async function updateDetails(client: ApiClient, id: number, f: ProductDetailsForm) {
@@ -564,8 +630,30 @@ export async function updatePrice(client: ApiClient, id: number, p: PriceForm) {
   return client.put(`/api/merchant/products/${await productRef(client, id)}/price`, buildPricePayload(p), { lang: 'en' });
 }
 
+/**
+ * PUT /products/{hashed id}/inventory. `sku` and `barcode` are sent only when they change: both have a
+ * unique-per-store rule there, and an unchanged value has nothing to check (the backend keeps the field
+ * when it is absent — Arr::only). This also avoids the product clashing with its own SKU.
+ */
 export async function updateInventory(client: ApiClient, id: number, inv: InventoryForm, hasVariantsFlag: boolean) {
-  return client.put(`/api/merchant/products/${await productRef(client, id)}/inventory`, buildInventoryPayload(inv, { hasVariants: hasVariantsFlag }), { lang: 'en' });
+  if (!currentCodes.has(id)) {
+    // One GET gives both the hashed id and the current SKU / barcode (show accepts the numeric id).
+    rememberProduct(productFromEnvelope(await client.get(`/api/merchant/products/${id}`, { lang: 'en' })));
+    if (!currentCodes.has(id)) currentCodes.set(id, { sku: null, barcode: null });
+  }
+  const ref = await productRef(client, id, { strict: true });
+  const body = buildInventoryPayload(inv, { hasVariants: hasVariantsFlag });
+  const cur = currentCodes.get(id);
+  if (cur) {
+    if (normCode(body.sku) === cur.sku) delete body.sku;
+    if (normCode(body.barcode) === cur.barcode) delete body.barcode;
+  }
+  const res = await client.put(`/api/merchant/products/${ref}/inventory`, body, { lang: 'en' });
+  currentCodes.set(id, {
+    sku: 'sku' in body ? normCode(body.sku) : cur?.sku ?? null,
+    barcode: 'barcode' in body ? normCode(body.barcode) : cur?.barcode ?? null,
+  });
+  return res;
 }
 
 export interface UploadResult {

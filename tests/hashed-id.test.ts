@@ -69,3 +69,40 @@ describe('product URLs use the hashed id (inventory SKU check only decodes hashe
     expect(calls.filter((c) => c.method === 'PUT').every((c) => c.url.includes(encodeURIComponent(HASHED)))).toBe(true);
   });
 });
+
+describe('inventory sends sku / barcode only when they change', () => {
+  it('product already has this SKU and barcode (e.g. product 1340) -> neither is sent, even with a numeric URL', async () => {
+    const { forgetHashedIds, updateInventory, emptyInventory } = await import('../src/shared/api/products');
+    forgetHashedIds();
+    const { fetch, calls } = fakeFetch([
+      // A server that never returns hashed ids: the URL stays numeric, the body must still not clash.
+      { method: 'GET', match: '/api/merchant/products/1340', respond: () => ok({ id: 1340, sku: 'ABC-1', barcode: '123' }) },
+      { method: 'PUT', match: '/api/merchant/products/1340/inventory', respond: (c) => ('sku' in c.body ? { status: 422, json: { message: 'invalid', errors: { sku: ['This SKU is already in use.'] } } } : ok({})) },
+    ]);
+    const client = makeClient(fetch);
+    await updateInventory(client, 1340, { ...emptyInventory(), sku: ' abc-1 ', barcode: '123', total_stock: 5 }, false);
+    const put = calls.find((c) => c.method === 'PUT')!;
+    expect('sku' in put.body).toBe(false);
+    expect('barcode' in put.body).toBe(false);
+    expect(put.body.total_stock).toBe(5);
+  });
+
+  it('a changed SKU or a product without one -> sent', async () => {
+    const { forgetHashedIds, updateInventory, emptyInventory } = await import('../src/shared/api/products');
+    forgetHashedIds();
+    const { fetch, calls } = fakeFetch([
+      { method: 'GET', match: '/api/merchant/products/7', respond: () => ok({ id: HASHED, product_id: 7, sku: null, barcode: 'OLD' }) },
+      { method: 'PUT', match: /\/inventory$/, respond: () => ok({}) },
+    ]);
+    const client = makeClient(fetch);
+    await updateInventory(client, 7, { ...emptyInventory(), sku: 'NEW-1', barcode: 'NEW' }, false);
+    const put = calls.find((c) => c.method === 'PUT')!;
+    expect(put.body.sku).toBe('NEW-1');
+    expect(put.body.barcode).toBe('NEW');
+    // Next save with the same values: nothing to re-check.
+    await updateInventory(client, 7, { ...emptyInventory(), sku: 'NEW-1', barcode: 'NEW' }, false);
+    const second = calls.filter((c) => c.method === 'PUT')[1];
+    expect('sku' in second.body).toBe(false);
+    expect(calls.filter((c) => c.method === 'GET')).toHaveLength(1);
+  });
+});

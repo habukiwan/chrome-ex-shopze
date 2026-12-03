@@ -25,6 +25,7 @@ import { t, loc, tParts, fieldLabel, formatIssue, type MsgKey } from '../../ui/i
 import { describeError, infoOf } from '../../ui/errors';
 import { useLookups } from '../../ui/useLookups';
 import FieldErrors from '../../ui/FieldErrors.vue';
+import LookupSelect from './LookupSelect.vue';
 
 const props = defineProps<{ productId: number | null }>();
 const emit = defineEmits<{ (e: 'back'): void; (e: 'created', id: number): void }>();
@@ -147,10 +148,6 @@ function removeMedia(i: number) {
 }
 
 // ---------- multi-selects ----------
-function toggleIn(list: number[], v: number) {
-  const i = list.indexOf(v);
-  i >= 0 ? list.splice(i, 1) : list.push(v);
-}
 function toggleShipping(v: (typeof SHIPPING_SERVICE_TYPES)[number]) {
   const list = details.shipping_service_types ? [...details.shipping_service_types] : [];
   const i = list.indexOf(v);
@@ -355,13 +352,20 @@ const updating = computed(() => tParts('modeUpdating', 'id'));
               <textarea v-model="details.description.ar" dir="rtl" rows="6" v-bind="aria('description.ar', !isEdit)"></textarea>
               <FieldErrors :id="eid('description.ar')" :msgs="fe('description.ar')" />
             </label>
-            <label class="field"><span>{{ t('brand') }}</span>
-              <select v-model="details.brand_id" v-bind="aria('brand_id')">
-                <option :value="null">{{ t('none') }}</option>
-                <option v-for="b in lookups.brands.items" :key="b.id" :value="b.id">{{ loc(b.label) }}</option>
-              </select>
+            <div class="field"><span :id="fid('brand_id') + '-l'">{{ t('brand') }}</span>
+              <LookupSelect
+                :id="fid('brand_id')"
+                :model-value="details.brand_id == null ? 'none' : String(details.brand_id)"
+                :items="lookups.brands.items"
+                :loading="lookups.brands.loading"
+                :extra="[{ value: 'none', label: t('none') }]"
+                :invalid="fe('brand_id').length > 0"
+                :aria-labelledby="fid('brand_id') + '-l'"
+                :aria-describedby="fe('brand_id').length ? eid('brand_id') : undefined"
+                @update:model-value="details.brand_id = $event === 'none' ? null : Number($event)"
+              />
               <FieldErrors :id="eid('brand_id')" :msgs="fe('brand_id')" />
-            </label>
+            </div>
             <label class="field"><span>{{ t('hsCode') }}</span>
               <select v-model="details.harmonized_system_code_id" v-bind="aria('harmonized_system_code_id')">
                 <option :value="null">{{ t('none') }}</option>
@@ -425,24 +429,32 @@ const updating = computed(() => tParts('modeUpdating', 'id'));
             <FieldErrors :id="eid('shipping_service_types')" :msgs="fe('shipping_service_types')" />
           </fieldset>
 
-          <fieldset :id="fid('category_ids')" class="group" :aria-describedby="fe('category_ids').length ? eid('category_ids') : undefined">
-            <legend>{{ t('categories') }}<span class="req" aria-hidden="true">*</span><span class="sr-only"> ({{ t('required') }})</span></legend>
-            <div class="checks" :class="{ invalid: fe('category_ids').length }">
-              <label v-for="c in lookups.categories.items" :key="c.id">
-                <input type="checkbox" :checked="details.category_ids.includes(c.id)" @change="toggleIn(details.category_ids, c.id)" /> {{ loc(c.label) }}
-              </label>
-            </div>
+          <div class="field">
+            <span :id="fid('category_ids') + '-l'">{{ t('categories') }}<span class="req" aria-hidden="true">*</span><span class="sr-only"> ({{ t('required') }})</span></span>
+            <LookupSelect
+              :id="fid('category_ids')"
+              v-model="details.category_ids"
+              multiple
+              :items="lookups.categories.items"
+              :loading="lookups.categories.loading"
+              :invalid="fe('category_ids').length > 0"
+              :aria-labelledby="fid('category_ids') + '-l'"
+              :aria-describedby="fe('category_ids').length ? eid('category_ids') : undefined"
+            />
             <FieldErrors :id="eid('category_ids')" :msgs="fe('category_ids')" />
-          </fieldset>
-          <fieldset :id="fid('collection_ids')" class="group">
-            <legend>{{ t('collections') }}</legend>
-            <div class="checks">
-              <label v-for="c in lookups.collections.items" :key="c.id">
-                <input type="checkbox" :checked="details.collection_ids.includes(c.id)" @change="toggleIn(details.collection_ids, c.id)" /> {{ loc(c.label) }}
-              </label>
-            </div>
+          </div>
+          <div class="field">
+            <span :id="fid('collection_ids') + '-l'">{{ t('collections') }}</span>
+            <LookupSelect
+              :id="fid('collection_ids')"
+              v-model="details.collection_ids"
+              multiple
+              :items="lookups.collections.items"
+              :loading="lookups.collections.loading"
+              :aria-labelledby="fid('collection_ids') + '-l'"
+            />
             <FieldErrors :id="eid('collection_ids')" :msgs="fe('collection_ids')" />
-          </fieldset>
+          </div>
           <label class="row"><input v-model="details.is_charity" type="checkbox" /> {{ t('isCharity') }}</label>
         </fieldset>
       </section>

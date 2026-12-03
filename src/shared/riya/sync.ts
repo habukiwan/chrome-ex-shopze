@@ -1,10 +1,12 @@
 import type { ApiClient } from '../api/client';
 import { ApiError, errorsFor, toErrorInfo, type ApiErrorInfo } from '../api/errors';
 import {
-  createPhysical,
+  createPhysicalProduct,
   emptyDetails,
   emptyInventory,
   findProductBySku,
+  knownHashedId,
+  seedHashedId,
   normSku,
   loadProduct,
   mergeIds,
@@ -19,13 +21,19 @@ import {
 } from '../api/products';
 import {
   buildVariantPayload,
+  createAttribute,
+  deleteVariant,
   detectAttributes,
   existingVariants,
+  namedColor,
+  namedSize,
   loadAttributeOptions,
   loadAttributes,
   loadWarehouses,
+  resolveOptionId,
   saveVariants,
   updateVariant,
+  type AttributeInfo,
   type OptionInfo,
 } from '../api/variants';
 import { SHORT_DESCRIPTION_MAX, type Lang } from '../config';
@@ -50,6 +58,8 @@ export interface SyncState {
   done: { details: boolean; price: boolean; inventory: boolean; variants?: boolean; publish?: boolean };
   /** Shopsze variant ids by variant SKU (alternative products), so re-sends update instead of duplicating. */
   variantIds?: Record<string, number>;
+  /** Shopsze hashed product id (the `id` of ProductResource), saved so every update uses it, even after a restart. */
+  shopszeHash?: string | null;
   status: 'new' | 'syncing' | 'partial' | 'synced' | 'error';
   failedStep: SyncStep | null;
   error: ApiErrorInfo | null;
@@ -78,6 +88,19 @@ export interface ImportAssign {
   dimensions?: Dimensions;
   /** Override the automatic simple/alternative choice. */
   productKind?: 'simple' | 'alternative';
+  /** Shopsze attributes / options chosen for this product's Riya colours and sizes. */
+  variantAttrs?: VariantAttrMap;
+}
+
+export interface VariantAttrMap {
+  colorAttributeId?: number | null;
+  sizeAttributeId?: number | null;
+  /** option_id per Riya value, keyed by optionKey(attributeId, value). Missing = match by name, else create. */
+  options?: Record<string, number>;
+}
+
+export function optionKey(attributeId: number, v: I18n): string {
+  return `${attributeId}:${(v.en || v.ar).trim().toLowerCase()}|${(v.ar || v.en).trim().toLowerCase()}`;
 }
 
 export interface Dimensions {
@@ -129,14 +152,16 @@ export interface ImportSettings {
 export type ProductKind = 'simple' | 'alternative';
 
 /** Alternative when Riya has more than one size (each size → a variant); otherwise simple. */
+/** Alternative when there is more than one colour × size combination (each → a variant); otherwise simple. */
 export function productKind(rec: ImportRecord): ProductKind {
-  return rec.assign?.productKind ?? ((rec.product.sizes?.length ?? 0) > 1 ? 'alternative' : 'simple');
+  const combos = Math.max(1, rec.product.sizes?.length ?? 0) * Math.max(1, riyaColors(rec.product).length);
+  return rec.assign?.productKind ?? (combos > 1 ? 'alternative' : 'simple');
 }
 
 export interface VariantRow {
   name: I18n;
   sku: string;
-  size: I18n;
+  size: I18n | null;
   color: I18n | null;
   stock: number;
   barcode: string;
@@ -153,10 +178,31 @@ function skuPart(s: string): string {
   return s.trim().replace(/[\s/]+/g, '-').replace(/[^\p{L}\p{N}.-]/gu, '').toUpperCase() || 'X';
 }
 
-/** One variant per Riya size (with the page's colour as a second attribute). */
+/** Cartesian product (dashboard CreatePhysicalProducts.vue `cartesian`). */
+export function cartesian<T>(arrays: T[][]): T[][] {
+  return arrays.reduce<T[][]>((acc, curr) => acc.flatMap((a) => curr.map((c) => [...a, c])), [[]]);
+}
+
+type ColorOpt = { name: I18n; hex?: string | null; stock: number | null; barcode: string | null };
+type SizeOpt = { name: I18n; stock: number | null; barcode: string | null };
+
+/** Riya colours of the page (all of them; older records only have the single `color`). */
+export function riyaColors(p: ScrapedProduct): ColorOpt[] {
+  if (p.colors?.length) return p.colors;
+  return p.color ? [{ name: p.color.name, hex: p.color.hex, stock: null, barcode: null }] : [];
+}
+
+/**
+ * Variants like the dashboard's "Generate": attribute groups [colour, size] → every combination
+ * (e.g. Navy Blue - S, Navy Blue - M, …), name = "colour - size", one attribute entry per group.
+ * One colour (Riya's usual case) keeps the SKUs `<sku>-<size>` so earlier imports still match.
+ */
 export function variantRows(p: ScrapedProduct): VariantRow[] {
-  const sizes = p.sizes ?? [];
-  const color = p.color?.name ?? null;
+  const sizes: (SizeOpt | null)[] = p.sizes?.length ? p.sizes : [null];
+  const colorList = riyaColors(p);
+  const colors: (ColorOpt | null)[] = colorList.length ? colorList : [null];
+  if (!p.sizes?.length && colorList.length < 2) return [];
+  const manyColors = colorList.length > 1;
   const used = new Set<string>();
   const unique = (base: string) => {
     let sku = base;
@@ -164,18 +210,29 @@ export function variantRows(p: ScrapedProduct): VariantRow[] {
     used.add(sku.toUpperCase());
     return sku;
   };
-  return sizes.map((s) => ({
-    name: {
-      en: [color?.en, s.name.en || s.name.ar].filter(Boolean).join(' - '),
-      ar: [color?.ar || color?.en, s.name.ar || s.name.en].filter(Boolean).join(' - '),
-    },
-    sku: unique(`${p.sku}-${skuPart(s.name.en || s.name.ar)}`),
-    legacySku: `${p.sku}-${legacySkuPart(s.name.en || s.name.ar)}`,
-    size: s.name,
-    color,
-    stock: Math.max(0, s.stock ?? 0),
-    barcode: s.barcode ?? '',
-  }));
+  return cartesian<ColorOpt | SizeOpt | null>([colors, sizes]).map(([c, s]) => {
+    const color = (c as ColorOpt | null)?.name ?? null;
+    const sz = s as SizeOpt | null;
+    const size = sz?.name ?? null;
+    const label = (v: I18n | null, lang: 'en' | 'ar') => (v ? (lang === 'en' ? v.en || v.ar : v.ar || v.en) : '');
+    const parts = [manyColors && color ? color.en || color.ar : '', size ? size.en || size.ar : ''].filter(Boolean);
+    // Stock: per size when there is one colour; with several colours Riya has no per-combination stock → the smaller one.
+    const stocks = [manyColors ? (c as ColorOpt | null)?.stock : null, sz?.stock].filter((x): x is number => x !== null && x !== undefined);
+    const stock = stocks.length ? Math.min(...stocks) : 0;
+    return {
+      name: {
+        en: [label(color, 'en'), label(size, 'en')].filter(Boolean).join(' - '),
+        ar: [label(color, 'ar'), label(size, 'ar')].filter(Boolean).join(' - '),
+      },
+      sku: unique(`${p.sku}-${parts.map(skuPart).join('-')}`),
+      legacySku: `${p.sku}-${legacySkuPart(size ? size.en || size.ar : '')}`,
+      size,
+      color,
+      stock: Math.max(0, stock),
+      // A size barcode belongs to one colour only: with several colours leave it empty (unique per store).
+      barcode: manyColors ? '' : sz?.barcode ?? '',
+    };
+  });
 }
 
 /** Dashboard pricing: `price` = regular, `sale_price` = price after discount. */
@@ -244,8 +301,9 @@ export function detailsForCreate(rec: ImportRecord, settings: ImportSettings): P
     media: rec.sync.uploaded.map((u, i) => ({ file_path: u.path, is_default: i === 0, sort_order: i })),
     // Like the dashboard: always created as draft; publishing is the last step.
     status: 'draft',
+    // Sent at create so a duplicate SKU fails before a product exists (the backend accepts it; inventory saves it again).
+    // No inner_product_type, like the dashboard: backend default `simple`; the variants step turns it `alternative`.
     sku: rec.product.sku,
-    inner_product_type: productKind(rec),
   };
 }
 
@@ -344,7 +402,7 @@ export function preflightImport(rec: ImportRecord, settings: ImportSettings): Is
           price: prices.price,
           salePrice: prices.salePrice,
           quantity: r.stock,
-          attributeCount: 1,
+          attributeCount: (r.color ? 1 : 0) + (r.size ? 1 : 0),
         })),
       ).filter((i) => !(i.code === 'required' && /^variants\.\d+\.price$/.test(i.field) && p.price === null)),
     );
@@ -382,13 +440,42 @@ async function cached<T>(deps: SyncDeps, key: string, fn: () => Promise<T>): Pro
   return c.get(key) as Promise<T>;
 }
 
-/** Warehouse + size/colour attributes + their options, resolved like the dashboard. */
-async function variantSetup(deps: SyncDeps, settings: ImportSettings, needColor: boolean) {
-  const attrs = await cached(deps, 'attributes', () => loadAttributes(deps.client));
+/** Colour / size attribute for a product: its own choice, else the send setting, else detected by key/name. */
+export function pickAttributes(attrs: AttributeInfo[], settings: ImportSettings, map?: VariantAttrMap): { color: number | null; size: number | null } {
   const detected = detectAttributes(attrs);
-  const sizeAttr = settings.sizeAttributeId ?? detected.size;
-  const colorAttr = needColor ? (settings.colorAttributeId ?? detected.color) : null;
-  if (!sizeAttr) throw new Error('No "Size" attribute found in your store. Choose the size attribute in Send settings.');
+  const live = (id: number | null | undefined) => (id && attrs.some((a) => a.id === id) ? id : null);
+  let color = live(map?.colorAttributeId) ?? live(settings.colorAttributeId) ?? detected.color;
+  let size = live(map?.sizeAttributeId) ?? live(settings.sizeAttributeId) ?? detected.size;
+  // Colour and size on one attribute would put the colour among the sizes on the storefront. Keep that
+  // attribute for the side its name says (size unless it is named colour) and find / create the other one.
+  if (color && color === size) {
+    const shared = attrs.find((a) => a.id === color)!;
+    const rest = attrs.filter((a) => a.id !== shared.id);
+    if (namedColor(shared) && !namedSize(shared)) size = detectAttributes(rest).size;
+    else color = detectAttributes(rest).color;
+  }
+  return { color, size };
+}
+
+/** Warehouse + size/colour attributes + their options, resolved like the dashboard. */
+async function variantSetup(deps: SyncDeps, settings: ImportSettings, need: { color: boolean; size: boolean }, map?: VariantAttrMap) {
+  const attrs = await cached(deps, 'attributes', () => loadAttributes(deps.client));
+  const picked = pickAttributes(attrs, settings, map);
+  // Colour and size must be two different attributes, or the colour shows up as one more size on the storefront.
+  if (need.color && need.size && picked.color && picked.color === picked.size) {
+    const name = attrs.find((a) => a.id === picked.size)?.name ?? `#${picked.size}`;
+    throw new Error(`Colour and size are set to the same Shopsze attribute (${name}). Choose a different colour attribute in Send settings.`);
+  }
+  // No colour / size attribute in the store → create it once (shared by the next products of this run),
+  // so the colour is always its own picker (first) and the sizes their own.
+  const ensure = async (kind: 'color' | 'size', id: number | null) => {
+    if (id) return id;
+    const made = await cached(deps, `create-attribute:${kind}`, () => createAttribute(deps.client, kind));
+    if (!attrs.some((a) => a.id === made.id)) attrs.push(made);
+    return made.id;
+  };
+  const colorAttr = need.color ? await ensure('color', picked.color) : null;
+  const sizeAttr = need.size ? await ensure('size', picked.size) : null;
   let warehouseId = settings.warehouseId ?? null;
   if (!warehouseId) {
     const ws = await cached(deps, 'warehouses', () => loadWarehouses(deps.client));
@@ -403,10 +490,19 @@ async function variantSetup(deps: SyncDeps, settings: ImportSettings, needColor:
 }
 
 /**
- * Sends one imported product to Shopsze, in the same order as the merchant dashboard (handleSaveAll):
- *  1. upload all images
- *  2. create the product as draft (inner_product_type simple | alternative)  — or update it
- *  3. price  4. inventory  5. variants (alternative only)  6. publish
+ * Sends one imported product to Shopsze, step by step like the merchant dashboard (handleSaveAll) and the
+ * backend (MerchantProductService / ProductRepository / ProductVariantController::storeForProduct):
+ *  1. images: upload every image, then put their paths in the create payload (`media`)
+ *  2. details: POST /products/physical (names, descriptions, categories, collections, brand, media) as draft.
+ *     No inner_product_type, like the dashboard: the backend defaults to `simple` and creates the default
+ *     variant + its stock row in the store's default warehouse. Existing product → PUT /products/{hashed id}.
+ *  3. price: PUT /products/{hashed id}/price
+ *  4. stock & warehouse: PUT /products/{hashed id}/inventory (SKU, barcode, stock, weight/size). For a simple
+ *     product the backend writes the stock to the default variant in the default warehouse.
+ *  5. variants (alternative only): POST /products/{hashed id}/variants with the new ones (warehouse + quantity
+ *     per variant), then PUT /product-variants/{id} for existing ones. A batch of 2+ new variants makes the
+ *     backend drop the placeholder default variant and switch the product to `alternative`.
+ *  6. publish: PUT /products/{hashed id} with status=published.
  * Each call runs only after the previous one succeeded. Partially sent products continue from the
  * failed step and are never created twice.
  */
@@ -426,6 +522,7 @@ async function linkBySku(deps: SyncDeps, rec: ImportRecord): Promise<boolean> {
     throw new Error(`SKU ${sku} is already a variant SKU of Shopsze product #${hit.id}${hit.ownSku ? ` (${hit.ownSku})` : ''}. It was not changed.`);
   }
   rec.sync.shopszeId = hit.id;
+  rec.sync.shopszeHash = knownHashedId(hit.id);
   rec.sync.done = NOT_DONE();
   rec.sync.variantIds = {};
   return true;
@@ -454,6 +551,8 @@ export async function syncImport(deps: SyncDeps, sku: string, settings: ImportSe
   await save();
 
   let step: SyncStep = 'details';
+  // Hashed id saved with this import (survives service-worker restarts, which clear the in-memory cache).
+  seedHashedId(rec.sync.shopszeId, rec.sync.shopszeHash);
   try {
     // SKU is unique: if no local link, look the SKU up on Shopsze and update that product instead of creating a duplicate.
     if (rec.sync.shopszeId === null && (await linkBySku(deps, rec))) await save();
@@ -477,7 +576,7 @@ export async function syncImport(deps: SyncDeps, sku: string, settings: ImportSe
     const isNew = rec.sync.shopszeId === null;
     const isAlt = productKind(rec) === 'alternative';
     const rows = isAlt ? variantRows(p) : [];
-    if (isAlt && rows.length === 0) throw new Error('Alternative product needs Riya sizes to create variants from. Grab the product page again or set it to Simple.');
+    if (isAlt && rows.length === 0) throw new Error('Alternative product needs Riya sizes or colours to create variants from. Grab the product page again or set it to Simple.');
 
     // 1. Images first (only needed for create; uploaded paths are kept so retries do not re-upload).
     if (isNew) {
@@ -504,16 +603,21 @@ export async function syncImport(deps: SyncDeps, sku: string, settings: ImportSe
     if (isNew) {
       if (effectiveCategoryIds(rec, settings).length === 0) throw new Error('Choose at least one Shopsze category before sending.');
       lastDetails = detailsForCreate(rec, settings);
-      let id: number;
+      let created: Awaited<ReturnType<typeof createPhysicalProduct>>;
       try {
-        id = await createPhysical(deps.client, lastDetails);
+        created = await createPhysicalProduct(deps.client, lastDetails);
       } catch (e) {
         // 422 "sku taken" (another browser / race / lookup miss) → link to the owner and update it instead, once.
         if (attempt > 0 || !isFieldTaken(e, 'sku') || !(await linkBySku(deps, rec))) throw e;
         await save();
         return await syncImport(deps, sku, settings, attempt + 1);
       }
-      rec.sync.shopszeId = id;
+      // Save both ids from the create response: product_id (number) and id (hashed). Price, inventory,
+      // variants and publish all go to /products/{hashed id}.
+      rec.sync.shopszeId = created.id;
+      rec.sync.shopszeHash = created.hashedId;
+      // The default variant the backend created with this simple product (used by the variants step).
+      existing = existingVariants({ variants: created.rawVariants });
       rec.sync.done.details = true;
       await save();
     } else if (!rec.sync.done.details || !rec.sync.done.inventory || (isAlt && !rec.sync.done.variants)) {
@@ -524,11 +628,13 @@ export async function syncImport(deps: SyncDeps, sku: string, settings: ImportSe
         // Linked product was deleted on Shopsze (or another store): forget the link and resolve by SKU again, once.
         if (attempt > 0 || !(e instanceof ApiError && e.toInfo().status === 404)) throw e;
         rec.sync.shopszeId = null;
+        rec.sync.shopszeHash = null;
         rec.sync.done = NOT_DONE();
         rec.sync.variantIds = {};
         await save();
         return await syncImport(deps, sku, settings, attempt + 1);
       }
+      rec.sync.shopszeHash = knownHashedId(rec.sync.shopszeId) ?? rec.sync.shopszeHash ?? null;
       if (!loaded.editable) {
         throw new Error(`Shopsze product #${rec.sync.shopszeId} with this SKU is a ${loaded.productType} product, not physical. It was not changed.`);
       }
@@ -568,15 +674,46 @@ export async function syncImport(deps: SyncDeps, sku: string, settings: ImportSe
     // 5. Variants (alternative): one call with every size; existing ones are updated by id.
     if (isAlt && !rec.sync.done.variants) {
       step = 'variants';
-      const setup = await variantSetup(deps, settings, rows.some((r) => r.color));
+      const map = rec.assign?.variantAttrs;
+      const setup = await variantSetup(
+        deps,
+        settings,
+        { color: rows.some((r) => r.color), size: rows.some((r) => r.size) },
+        map,
+      );
+      // Every colour / size → an option_id of its attribute (chosen, same name, or created now), one at a time.
+      const optionIds = new Map<string, number>();
+      const resolve = async (attributeId: number, value: I18n, hex?: string | null) => {
+        const key = optionKey(attributeId, value);
+        if (!optionIds.has(key)) {
+          optionIds.set(key, await resolveOptionId(deps.client, attributeId, value, setup.options.get(attributeId)!, map?.options?.[key], hex));
+        }
+        return optionIds.get(key)!;
+      };
+      // Riya's colour code goes on a newly created colour option (storefront swatch).
+      const hexOf = (c: I18n) => riyaColors(p).find((x) => x.name.en === c.en && x.name.ar === c.ar)?.hex ?? null;
+      const rowAttrs: { attributeId: number; optionId: number }[][] = [];
+      for (const r of rows) {
+        const list: { attributeId: number; optionId: number }[] = [];
+        if (setup.colorAttr && r.color) list.push({ attributeId: setup.colorAttr, optionId: await resolve(setup.colorAttr, r.color, hexOf(r.color)) });
+        if (setup.sizeAttr && r.size) list.push({ attributeId: setup.sizeAttr, optionId: await resolve(setup.sizeAttr, r.size) });
+        rowAttrs.push(list);
+      }
       const prices = variantPrices(p);
       // Server data wins: a stored id is kept only if that variant still exists (deleted/recreated → no 404 loop).
       const live = new Set(existing.map((v) => v.id));
       const ids: Record<string, number> = {};
       for (const [k, id] of Object.entries(rec.sync.variantIds ?? {})) if (live.has(id)) ids[normSku(k)] = id;
       for (const v of existing) if (v.sku) ids[normSku(v.sku)] = v.id;
-      // Reuse an auto-created default variant (no attributes) for the first size instead of leaving it orphaned.
-      const spareDefault = existing.find((v) => v.isDefault && !v.hasAttributes && !Object.values(ids).includes(v.id));
+      // Product just created as `simple`: its placeholder default variant is not in `existing` yet.
+      // Only if the create response had no variants (older backend): fetch them once.
+      if (isNew && existing.length === 0) {
+        existing = existingVariants({ variants: (await loadProduct(deps.client, rec.sync.shopszeId!, deps.lang)).rawVariants });
+      }
+      // Placeholder default variant of a simple product: no attributes, SKU = the product SKU (backend
+      // createDefaultVariantForSimpleProduct), so match it by "not claimed by a size row", not by SKU.
+      const rowIds = new Set(rows.flatMap((r) => [ids[normSku(r.sku)], ids[normSku(r.legacySku)]]).filter((x): x is number => !!x));
+      const spareDefault = existing.find((v) => !v.hasAttributes && !rowIds.has(v.id));
       // Old-scheme SKU match, used once per variant (colliding legacy SKUs cannot map two rows to one variant).
       const claimed = new Set<number>(rows.map((r) => ids[normSku(r.sku)]).filter((x): x is number => !!x));
       const takeLegacy = (r: VariantRow): number | undefined => {
@@ -587,43 +724,51 @@ export async function syncImport(deps: SyncDeps, sku: string, settings: ImportSe
       };
       const built = rows.map((r, i) => ({
         row: r,
-        id: ids[normSku(r.sku)] ?? takeLegacy(r) ?? (i === 0 ? spareDefault?.id : undefined),
-        body: buildVariantPayload(
-          {
-            name: r.name,
-            sku: r.sku,
-            price: prices.price,
-            salePrice: prices.salePrice,
-            warehouseId: setup.warehouseId,
-            barcode: r.barcode,
-            quantity: r.stock,
-            isDefault: i === 0,
-            sortOrder: i,
-            attributes: [
-              ...(setup.colorAttr && r.color ? [{ attributeId: setup.colorAttr, option: r.color.en || r.color.ar }] : []),
-              { attributeId: setup.sizeAttr, option: r.size.en || r.size.ar },
-            ],
-          },
-          setup.options,
-        ),
+        id: ids[normSku(r.sku)] ?? takeLegacy(r) ?? undefined,
+        index: i,
+        body: buildVariantPayload({
+          name: r.name,
+          sku: r.sku,
+          price: prices.price,
+          salePrice: prices.salePrice,
+          warehouseId: setup.warehouseId,
+          barcode: r.barcode,
+          quantity: r.stock,
+          isDefault: i === 0,
+          sortOrder: i,
+          // One entry per attribute group, in group order (colour, size) — like the dashboard's Generate.
+          attributes: rowAttrs[i],
+        }),
       }));
-      // Like the dashboard: existing variants → PUT one by one; new ones → one bulk POST without ids.
-      for (const b of built) {
-        if (!b.id) continue;
-        await updateVariant(deps.client, b.id, b.body);
-        ids[normSku(b.row.sku)] = b.id;
-      }
+      // The backend removes the placeholder only for a batch of 2+ new variants. With fewer, give the
+      // placeholder to the first new size (PUT) so the product is not left with an empty default variant.
+      const pending = built.filter((b) => !b.id);
+      if (spareDefault && pending.length > 0 && pending.length < 2) pending[0].id = spareDefault.id;
+
+      // Dashboard order (handleSaveVariants): 1) create the new ones in one bulk POST, 2) update existing ones.
       const fresh = built.filter((b) => !b.id);
       if (fresh.length) {
+        if (!fresh.some((b) => b.body.is_default === 1) && !built.some((b) => b.id && b.body.is_default === 1)) fresh[0].body.is_default = 1;
         const saved = await saveVariants(deps.client, rec.sync.shopszeId!, fresh.map((b) => b.body));
         saved.forEach((s, i) => {
           const key = s.sku && fresh.some((b) => normSku(b.row.sku) === normSku(s.sku)) ? s.sku : fresh[i]?.row.sku;
           if (key) ids[normSku(key)] = s.id;
         });
       }
-      // New option labels were created server-side: drop cached options so the next product reuses them.
-      if (built.some((b) => (b.body.attributes as any[]).some((x) => x.option_id === null))) {
-        for (const id of setup.options.keys()) deps.cache?.delete(`options:${id}`);
+      for (const b of built) {
+        if (!b.id) continue;
+        await updateVariant(deps.client, b.id, b.body);
+        ids[normSku(b.row.sku)] = b.id;
+      }
+      // Left-over variants of an earlier send (e.g. the colour saved as one more size, or a size Riya no
+      // longer shows) keep their options on the storefront → remove them. Only variants this extension made
+      // (SKU "<product sku>-…") and not used by a current row; the backend's placeholder is left to it.
+      const kept = new Set(rows.map((r) => ids[normSku(r.sku)]).filter((x): x is number => !!x));
+      const ours = normSku(`${p.sku}-`);
+      for (const v of existing) {
+        if (kept.has(v.id) || !v.hasAttributes || !normSku(v.sku).startsWith(ours)) continue;
+        await deleteVariant(deps.client, v.id);
+        for (const [k, id] of Object.entries(ids)) if (id === v.id) delete ids[k];
       }
       rec.sync.variantIds = ids;
       rec.sync.done.variants = true;

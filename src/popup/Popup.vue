@@ -41,7 +41,6 @@ async function logout() {
       <p class="muted">{{ t('signedInAs', { name: state.session.user.name || state.session.user.email || state.session.user.phone || '' }) }}</p>
       <p v-if="importCount !== null">{{ t('importsCount', { n: importCount }) }}</p>
       <button class="primary" style="width: 100%" @click="open('#/imports')">{{ t('openImporter') }}</button>
-      <button style="width: 100%" @click="open('#/products')">{{ t('openProducts') }}</button>
       <button class="danger" style="width: 100%" @click="logout">{{ t('logout') }}</button>
     </div>
   </main>
